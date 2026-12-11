@@ -1,0 +1,14 @@
+# SNES9x VOLT — never upload these.
+# The ROM is Nintendo's IP; save states are memory dumps derived from it.
+roms/
+states/
+# Build tree and compiled cores (rebuildable from source; ~290 MB).
+build/
+bin/
+fork/
+# Salvage prototypes — not part of the build (see SALVAGE.md).
+salvage/
+# Screenshots stay local by default; force-add individual shots deliberately.
+shots/
+__pycache__/
+*.pyc

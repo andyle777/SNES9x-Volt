@@ -1,0 +1,437 @@
+# SNES emulation route — verification log
+
+Date: 2026-12-10. Core: Snes9x 1.63 (libretro, buildbot nightly,
+`bin/snes9x_libretro.so`). Frontend: `driver.py` (ctypes, stdlib only).
+Test ROM: self-built 32 KB LoROM (`build/make_test_rom.py` →
+`roms/test.sfc`), reset code sets a pure-red backdrop (BGR555 0x001F)
+in CGRAM colour 0 and loops. No commercial ROM involved.
+
+## Test ROM generation — actual output
+
+```
+wrote /home/hatch/workspace/emulation/build/../roms/test.sfc (32768 bytes)
+checksum  = 0x13FA
+complement= 0xEC05 (sum 0xFFFF)
+reset code: 27 bytes at $00:8000
+```
+
+## End-to-end verification (`build/verify.py`) — actual output
+
+```
+core: Snes9x 1.63 f79edac
+av: base 256x224 fps 60.099
+CHECK boot+120 frames              PASS  frame 256x224 pixel_format RGB565 frames_run 120
+CHECK centre pixel is red          PASS  found (255, 0, 0) expected (255, 0, 0) at (128,112)
+CHECK screenshot written           PASS  /home/hatch/workspace/emulation/shots/test_frame120.png (755 bytes)
+CHECK save state                   PASS  /home/hatch/workspace/emulation/states/test.state (823407 bytes)
+after +60 frames: centre (255, 0, 0) frames_run 180
+CHECK state load + rerun           PASS  loaded 823407 bytes; centre (255, 0, 0) expected (255, 0, 0) frames_run 182
+post-load screenshot: /home/hatch/workspace/emulation/shots/test_after_state_load.png (755 bytes)
+RESULT: PASS (5/5 checks passed)
+exit=0
+```
+
+(The trailing `Map_LoROMMap` line in the raw output is the core's own
+stdout diagnostic confirming it mapped the ROM as LoROM.)
+
+Measured values:
+
+- Frame size: **256×224**, pixel format negotiated via
+  `SET_PIXEL_FORMAT`: **RGB565**.
+- Centre pixel at (128, 112): **(255, 0, 0)** — exactly the expected
+  conversion of BGR555 0x001F.
+- Save-state size: **823,407 bytes**; save → +60 frames → load →
+  +2 frames round-trip completed with the pixel still exact.
+- Screenshot PNGs: 755 bytes each (solid red frame).
+
+## CLI route (`driver.py`) — actual output
+
+Command:
+
+```
+python3 driver.py roms/test.sfc --frames 90 \
+    --script '{"10-20":["RIGHT"],"30":["A","START"]}' \
+    --screenshot shots/cli_test.png --save-state states/cli.state
+```
+
+Output:
+
+```
+core: Snes9x 1.63 f79edac (api 1)
+av: base 256x224 max 1024x478 fps 60.099 sample_rate 32040.0
+ran 90 frames; video 256x224 pixel_format RGB565
+screenshot: shots/cli_test.png (755 bytes)
+saved state: states/cli.state (823407 bytes)
+exit=0
+```
+
+## Result
+
+**PASS — 5/5 checks.** The route is complete: core loads via ctypes,
+the crafted ROM boots and executes (PPU backdrop colour proves CPU +
+PPU + video callback + RGB565→RGB conversion all work), screenshots
+write as valid PNGs, scripted joypad input is accepted, and save
+states round-trip. Ready for a real ROM in `roms/` (Andy's own copy
+of Super Metroid).
+
+## Addendum — 10 Dec 2026, first real-game boot (Super Metroid, Andy's ROM)
+
+- First boot attempts exposed a driver bug the test-ROM verification
+  could not catch (the test ROM ignores input): parse_script numbers
+  frames relative to a run, but run_frames looked scripts up by the
+  instance's absolute frame counter, so any script issued after
+  frame 0 silently pressed nothing. All early "gameplay" screenshots
+  were the game's attract-mode demos.
+- Fix: run_frames now treats script frames as relative to the start
+  of each call (matching parse_script, the CLI and the README).
+  Original suite re-run after the fix: 5/5 PASS.
+- Verified boot chain, each step screenshotted and eyeballed:
+  title (f2760) -> START -> SAMUS DATA file select -> OPTION MODE ->
+  START GAME -> full narration -> Ceres arrival cutscene -> gameplay,
+  Samus on the Ceres elevator platform, ENERGY 99.
+  Canonical start state: states/sm_ceres_start.state.
+
+## Addendum 2 — 10 Dec 2026, input proof on the real game (Andy's order: refix)
+
+- Root cause of the silent scripts was fixed in driver.py (script
+  frames are relative to each run_frames call) and play-level
+  helpers hold()/tap() were added. Original suite re-run: 5/5 PASS.
+- Button-by-button proof from states/sm_ceres_start.state, every
+  claim backed by a screenshot or a measurement:
+  START -> file select (shot). A -> menu confirm; in game, JUMP
+  (airborne frame, probe_A.png). DOWN -> crouch (probe_DOWN.png);
+  the Ceres start platform does not descend on DOWN — that is the
+  room's design (descent is on foot via the shaft ledges, done).
+  LEFT/RIGHT -> movement and turning throughout. B -> dash modifier.
+- The fire button was settled from the game's own CONTROLLER
+  SETTING screen (read in-game, in Japanese): Shot = X, Jump = A,
+  Dash = B, Item Select = SELECT, Item Cancel = Y, Angle Up = R,
+  Angle Down = L. (All earlier Y presses were Item Cancel — no-ops.)
+- Beam proof by frame differencing: after holding X, a 42-pixel
+  cluster at y=150 travels left at ~11 px/frame (centroid x 157 ->
+  148 -> 137 -> 126 -> 115), visible on alternating frames — the
+  game's projectile flicker, and the reason naive screenshots and
+  colour scans missed it.
+- Door proof: beam on the hatch, walk through — room transition
+  captured (bolt_door.png); state saved as
+  states/sm_ceres_corridor.state.
+- Determinism: the same script from the same state in two separate
+  processes produced byte-identical frames (sha256 match).
+- Incident and repair: menu probing toggled the cart's text
+  language to Japanese (A on a language row toggles it — measured).
+  Restored to English and verified off a fresh boot from the disk
+  SRAM: option screen hash 734bd639, identical to the original
+  English baseline.
+
+## Addendum 3 — First escape COMPLETE (10 Dec 2026, Andy's order "Finish the first escape")
+
+Route (all legs verified by RAM room ID + settled position reads):
+capsule E0B5 (stack jump, shoot west door) -> corridor/science room E021 (dash west)
+-> stairs room DFD7 floor (37,347) -> stair hop + platform (219,219) -> ledge jump
+(148,139) -> DF8D (478,139) -> west through DF8D (dip jump) -> DF45 air door,
+step (222,651) -> align to floor shelf (187,667) -> shaft climb:
+(45,571) -> (131,475) -> (45,379) -> (202,363) -> (104,267) centre platform
+-> (211,171) -> pad (115,75) -> elevator -> departure cutscene -> Zebes.
+
+Key lessons:
+- Script-based inputs (button IDs in run_frames dicts) are the reliable jump
+  instrument; multi-call hold() chains clip the A-hold and shorten jumps.
+- Save-state positions must be read AFTER settle frames; several "ledges"
+  (DFD7 cap/steps) were transient slope reads.
+- The escape timeline (screen shake/debris) perturbs jump arcs; a 30-frame
+  delay at the shaft entry shifted the pattern enough for a clean climb.
+- Final run: build/escape_final8.py with DELAY=30. Shaft entry (246,651);
+  climb iterations all first-try except one floor-hop retry.
+Receipts: states/d30_top.state (departure cutscene, game state 34),
+states/zebes_landing.state — Samus at Crateria Landing Site (room 91F8),
+(1153,1088), game state 8, ENERGY 99. Screenshots: shots/d30_top.png
+(Ceres in space), shots/verify_4.png (ship approaching Zebes),
+shots/zebes_rain.png (Samus on the gunship in the rain).
+
+## Addendum 4 — vision.py perception layer (11 Dec 2026, Andy's order)
+
+Built `vision.py` (wraps driver.LibretroCore): report() (WRAM avatar/world
+state), screen_pos() (layer-1 scroll $0911/$0915 — verified: nav40 gives
+scroll (256,0), screen pos (123,107)), annotated_capture() (3x upscale,
+magenta box on Samus; box offsets corrected after first capture cut her
+head off — final box ref-20..ref+22 frames the full sprite, verified by
+reading shots/vision/nav40_annotated.png), render_room() (colour PNG from
+WRAM tiles at $7F:0002; room_96BA.png matches the surveyed shaft: channel
+cols 18-29, mid-east chamber ~row 118, bottom chamber doors both ends),
+watched_run() (event-triggered capture on room/state change + every 120
+frames; smoke test fired at frames 0 and 120 only). Test:
+build/test_vision.py, all outputs as expected. NOT in v1: enemy/object
+report — enemy WRAM slots unverified, not shipping guessed addresses.
+
+## Addendum 5 — trek to first save room BLOCKED in 9E9F (11 Dec 2026, Andy's order "go automatically")
+
+Route this session: 91F8 → 92FD → 96BA shaft (adaptive descent) → 975C → 97B5 (DOWN hatch by pressing DOWN, not shooting) → 9E9F shaft → table gap → plateau (1211,571) → B pillar top (1119,651). Blocked at the C-block gate west of the floor (tx 51–63): top bar ~605 (feet), 112 px above the floor (feet 721). Max measured jump rise 102 px (straight up), 96 px dash-jump, 93 px standing jump; pillar-top jump apex feet 601 clears the bar by 4 px but the 80 px horizontal gap above 605 is not coverable (best ~40 px). ~50 scripts (build/sub79.py–sub104_tune3.py) incl. wall jumps and shooting the gate face — no route through. ENERGY 99/99 throughout, no deaths. First save room A184 NOT reached; no save made. Checkpoints: states/sub72.state (gate face (1029,699)), states/sub77_pillar.state (pillar top (1119,651)), states/sub69_top.state (plateau (1211,571)). Awaiting Andy's ruling.
+
+Driver bug found (matters for future work): `run_frames(count, {0: buttons})` holds the buttons ONLY on frame 0 — the script dict is per-frame. Correct form is a per-frame script dict or `core.hold()`. Early "dash doesn't work" readings were this bug; dash works when held correctly, but cannot help at the C-block (no run-up).
+
+## Addendum 5 — Subject: stock Snes9x built from source, verified, swapped in (11 Dec 2026)
+
+Andy's explicit go-ahead given in chat 11 Dec 2026 ("Go ahead — build from
+the cloned Snes9x source") after the security hold. Source: libretro/snes9x
+clone at fork/src, commit f79edac (reports itself "Snes9x 1.63 f79edac" —
+same commit the stock buildbot binary reports). Build: `make -j4` in
+fork/src/libretro, exit 0, snes9x_libretro.so 3,293,208 B.
+Verification (build/verify_fork.py): 6/6 PASS — the original 5 checks plus
+cross-compat: the stock core's zebes_landing.state loads in the fork build
+(room 0x91F8, (1153,1088), gs 8, E 99); save states 823,407 B both ways.
+A/B proof: fork vs stock rendering of the same state after 120 frames —
+shots/fork_landing.png and shots/stock_landing.png are sha256-IDENTICAL
+(2d656370…), pixel-for-pixel the same picture.
+Swap-in per FORK.md: fork build now at bin/snes9x_libretro.so; stock
+buildbot binary preserved at bin/snes9x_libretro.so.stock-buildbot.
+Post-swap: build/verify.py 5/5 PASS; build/test_vision.py telemetry and
+annotated capture identical to the stock run (27,644 B).
+
+## Addendum 6 — enemy/object report VERIFIED (11 Dec 2026, "sight work" brick 1)
+
+vision.py gains enemies() and annotated_capture_enemies() (additive;
+no existing behaviour changed — build/test_vision.py output identical
+to the Addendum 5 baseline, annotated capture still 27,644 B).
+
+Verified layout (empirical, not from a RAM map): enemy structs at
+$0F78, 24 slots x 0x40 bytes. +0x00 ID, +0x02 X, +0x04 X subpixel,
++0x06 Y, +0x08 Y subpixel. Positions are signed 16-bit room pixels;
+screen position = position - layer-1 scroll ($0911/$0915). Active =
+ID != 0 and Y != -192 ($FF40 park: a despawned enemy keeps its ID
+with Y parked there — Ceres Ridley after he leaves, seen in two
+independent fights).
+
+Evidence:
+- False start, owned: esc_fight.state is POST-fight (escape text);
+  its "moving clusters" were the EMERGENCY text typing out, and its
+  slot-0 struct is the parked leftover (Y=$FF40). play_progress.state
+  is mid-escape (timer running), also post-fight.
+- The fight was replayed fresh (build/sight_replay3.py + sight_replay4.py:
+  sm_ceres_corridor -> DFD7 floor-east door -> E021 -> E06B -> E0B5;
+  new states sight_replay_e021/e06b/e0b5.state). Slot 0 (ID E13F)
+  sat at perch (186,169), then swept X 41..224, Y -18..176 in step
+  with the sprite; Samus's energy fell 99 -> 28 and he parked at
+  Y=-192. Raw recording: build/sight_fight_snaps.pkl (2,400 samples).
+- Boxes drawn at the converted positions landed on Ridley's body at
+  (87,124), (174,19) and (41,160) (shots/vision/sight_box_step*.png,
+  read and confirmed), and mid-fight at (187,157) in the end-to-end
+  test capture (shots/vision/sight_e0b5_enemies.png).
+- 9E9F (sub72.state, read-only): 7 dormant spawns at coherent
+  positions; the two E6BF slots report screen (155,72) / (163,72) --
+  pixel-exact on the searchlight sprite at the cone's apex; EA7F
+  slot 6's box lands on its sprite at (195,184)
+  (shots/vision/sight_9e9f_enemies.png).
+- 975C (nav45.state): 10 slots of ID D87F, a tiny ambient flyer;
+  boxes land on the glowing specks (shots/vision/sight_975c_enemies.png).
+  Drift tracking (build/sight_drift.py): slot 3 flew (102,179) ->
+  (85,189) -> (49,207) -> (14,226) -> (-4,237) over 400 frames and
+  froze past the room edge -- position fields track a regular enemy
+  across many positions, and X is signed too. A flyer that exits
+  lingers frozen off-screen with its ID set; enemies() reports it
+  as off-screen and the docstring says so.
+- End-to-end: build/test_sight.py -- all scene assertions passed
+  (E0B5 fight triggered, Ridley on screen; 9E9F = 7 enemies;
+  975C = 10 enemies).
+
+
+## Addendum 7 -- CRT view: zfast_crt CPU port (11 Dec 2026)
+
+Andy's call: the base view stays the HDTV layer (clean integer
+upscale, ~2 ms/frame); a proven CRT filter gets added on top.
+Research (web, 11 Dec 2026) converged on zfast-crt by Greg Hogan:
+Libretro Docs call it "an excellent lightweight CRT shader... first
+stop for weak/mobile devices"; it runs 60 fps on a Raspberry Pi 3 at
+1920x1080 per its own header; crt-easymode costs ~8x more.
+
+- Pack downloaded (data only, nothing executed): libretro/glsl-shaders
+  shallow clone at fork/shaders/glsl-shaders, commit
+  a35069864b4bf30f8c8e740d57206543fb7e745e. Preset crt/zfast-crt.glslp
+  = single pass of crt/shaders/zfast_crt.glsl, filter_linear0 = true.
+- vision.py gained zfast_crt_filter() + Vision.crt_capture() --
+  additive; a faithful CPU port of the shader's math (Quilez i+4f^3
+  sharpened scaling, BLURSCALEX x-mix, brightness-dependent scanline
+  weights, FINEMASK alternate-column mask, #pragma parameter
+  defaults). numpy imported lazily; the rest of vision.py stays
+  stdlib-only. Bilinear sampling evaluated separably -- verified
+  byte-identical output to the four-corner form.
+- Cost on a 256x224 frame at 4x output (1024x896), median of 20:
+  84.3 ms/frame. Hand-rolled prototype was 265 ms/frame; the HD
+  integer upscale measures 0.37 ms (PIL NEAREST 3x) on this machine
+  (~2 ms in the earlier PIL measurement). Fine for stills-on-demand.
+- Output read and confirmed: shots/vision/landing_crt.png (from
+  states/zebes_landing.state via the live core) -- fine scanlines,
+  subtle grille, sky dithering blended smooth, Samus/ship/HUD fully
+  legible. Also shots/vision/raw2_run_crt.png via the PNG route.
+- build/test_vision.py re-run after the change: output identical to
+  the pre-change baseline (screen_pos (123,107), annotated capture
+  27,644 B, watched events at frames 0/120 only). No regressions.
+
+## Addendum 8 — SNES9X AI Build 0.5 assembled (11 Dec 2026, Andy's order "compile it together, version 0.5")
+
+Version stamp: `VERSION` in the emulation root ("SNES9X AI Build 0.5"
++ one line per component: core, driver, vision, hands, fx). No changes
+to the compiled core (`bin/snes9x_libretro.so` untouched). All new code
+stdlib-only.
+
+Components built:
+- **hands.py** (new) — the batch-command contract (SALVAGE.md take #1,
+  AriPlay's loop semantics, concept only): command
+  {seq, button set, frames capped at 120} -> receipt {seq, status,
+  frames_advanced, start_frame, end_frame, terminal report}. A seq not
+  newer than the last executed seq is rejected as stale and runs
+  nothing; malformed commands rejected as invalid. Wraps driver.py's
+  hold() unchanged.
+- **vision.py capture slimming** (Andy's two additions, FORK.md
+  addendum) — `encode_png_bytes()` (PNG in memory, zlib
+  compress_level=1), `capture_png_bytes()` (frame -> upscale LAST ->
+  encode; nothing touches disk), `upscale_rgb()`, `mean_abs_diff()`,
+  and `ChangeGate` (mean-abs-diff between successive terminal frames;
+  returns changed/unchanged + a stuck flag once the unchanged streak
+  exceeds the threshold).
+- **fx.py** (new) — Tier 2 vector tracker, generalised FX layer v1:
+  fed by `vision_detections()` (vision.enemies() + Samus from
+  vision.report()). Greedy nearest-neighbour association gated by
+  max_disp (64 px), velocity = per-frame delta EMA-smoothed
+  (alpha 0.5), coast <= 5 missed frames then die, confidence
+  0.5 start / +0.1 per match / -0.2 per coast. Output per frame:
+  {id, x, y, vx, vy, age, confidence}. No Kalman, no ML, by design.
+
+Verification (actual output, pre-finalize rule):
+- `build/verify_fork.py`: **RESULT: PASS (6/6 checks passed)** —
+  boot+120 frames, centre pixel red, screenshot, save state,
+  state load + rerun, SM stock state loads (room=0x91F8
+  pos=(1153,1088) gs=8 E=99).
+- `build/test_vision.py`: output identical to the pre-change baseline
+  (screen_pos (123,107), annotated capture 27,644 B, watched events at
+  frames 0/120 only, DONE).
+- `build/test_sight.py`: **ALL SCENE ASSERTIONS PASSED** (E0B5, 9E9F,
+  975C scenes).
+- Smoke test (script run from /tmp, gate14.state loaded READ-ONLY;
+  no state was saved at any point — gate14.state and escape_start.state
+  mtimes unchanged):
+  - start report matched the parked record: room 0x9E9F (40607),
+    Samus (1173,699), ENERGY 99.
+  - hands receipt seq=1 {status ok, frames_advanced 30,
+    start_frame 10, end_frame 40}; terminal report Samus (1211,699)
+    — walked east to the cage, as the room geometry predicts.
+  - stale replay of seq=1: {status rejected_stale, frames_advanced 0}.
+  - cap probe seq=2, 200 frames requested: frames_advanced 120.
+  - fx pass, 6 updates x 5 frames: 8 stable tracks every pass — the 7
+    dormant 9E9F enemy structs plus Samus as track id 8 at (1211,699);
+    velocities all 0.0 (static scene, correct); confidence ramped
+    0.5 -> 1.0 over the 6 passes.
+  - capture_png_bytes(scale=3): 102,458 bytes, PNG magic verified.
+  - ChangeGate: first frame changed (diff None); after 5 idle frames
+    diff 0.00286 -> unchanged, streak 1; same frame fed x4 ->
+    stuck True at streak 5 (stuck_after=3 in the probe).
+  - SMOKE OK.
+
+IrohRedux scan (Andy's order; `node cli/iroh.js <file> --scan` from
+~/workspace/iroh-ci-repro). Scope note, same as the earlier pass: a
+--scan traces the module import (definitions), not a live play
+session. Findings counts:
+- hands.py: 0 findings, 0 warnings, 5 events, neuron normal (-0.0844).
+- fx.py: 0 findings, 0 warnings, 7 events, neuron normal (-0.0882).
+- vision.py: 0 findings, 0 warnings, 26 events, neuron normal
+  (-0.0901). (Was 22 events pre-0.5; the +4 are the new module-level
+  definitions executing at import.)
+- driver.py: NOT re-scanned — known IrohRedux Python-tracer failure
+  (NameError: _RetroSystemInfo__iroh_assign on the ctypes Structure
+  definitions), recorded earlier today; the fault is in the tracer,
+  not driver.py, which runs the harness every session.
+
+## Addendum 9 — IrohRedux Python-tracer ctypes bug FIXED (11 Dec 2026, Andy's order "fix that bug in IrohRedux first, then test extensively")
+
+Root cause (one line): the Python tracer's AST instrumenter
+(~/workspace/iroh-ci-repro/python/iroh/trace.py) injected its hooks as
+bare `__iroh_*` names into the target program; CPython name-mangles
+any `__`-prefixed identifier textually inside a class definition to
+`_ClassName__iroh_*`, which is not in the injected globals — so every
+instrumented assignment / if-test / loop / except inside ANY class
+body or method died with NameError. driver.py's ctypes.Structure
+subclasses (class-body `_fields_` assignments) were just the first
+real file to hit it. Reproduced before the fix on driver.py
+(`name '_RetroSystemInfo__iroh_assign' is not defined`) and on three
+minimal cases (class-body assign -> _Foo__iroh_assign, method assign
+-> _Bar__iroh_assign, class-body if -> _Baz__iroh_if_test).
+
+Fix (working tree of ~/workspace/iroh-ci-repro, UNCOMMITTED — landing
+needs Andy's tap): renamed the five hooks in python/iroh/trace.py
+from `__iroh_*` to `_iroh_*` (single leading underscore is never
+name-mangled): _iroh_loop_test, _iroh_for_iter, _iroh_if_test,
+_iroh_catch, _iroh_assign — definitions, the AST Name ids in
+_Instrument, and the injected-globals keys in trace_code, plus a
+comment at the hook section recording why the single underscore is
+load-bearing. General fix: correct for any class body / method /
+ctypes.Structure, no special case for driver.py or any class name.
+No src/ JS touched (buble constraint not engaged).
+
+Regression test: python/tests/test_trace.py::
+TestTracer.test_ctypes_structure_class_body — traces a program
+defining `class Point(ctypes.Structure)` with `_fields_`, asserts
+the trace completes with no error and exactly one ASSIGN event for
+`_fields_` fired from inside the class body. PASS.
+
+Full suite (`npm test` in ~/workspace/iroh-ci-repro, run 11 Dec 2026,
+actual output): 922 ran, 1 failed — node 635 ran / 1 failed,
+python 26 ran / 0 failed (25 baseline + the new regression test),
+irohscript 252 / 0, cpp 9 / 0. The single node failure is
+tests/memory-catalog.test.js "offline memory catalog matches current
+documents and JSON artifacts" (ValueError: catalog documents are
+stale) — PRE-EXISTING and unrelated: it fails identically with the
+tracer fix stashed, and it is driven by the already-dirty
+memory/iroh-memory.sqlite3 in the working tree (left untouched, per
+orders). Against the 10 Dec baseline (921 total, 0 failed) the delta
+is +1 test (the regression test, passing) and this catalog failure,
+which predates the fix.
+
+Extensive re-scan (Andy's order; `node cli/iroh.js <file> --scan`
+from ~/workspace/iroh-ci-repro, same scope note as Addendum 8: a
+--scan traces the module import, not a live play session):
+- hands.py: 0 findings, 0 warnings, 5 events, neuron normal
+  (-0.0844) — identical to the pre-fix baseline.
+- fx.py: 0 findings, 0 warnings, 7 events, neuron normal (-0.0882)
+  — identical to baseline.
+- vision.py: 0 findings, 0 warnings, 26 events, neuron normal
+  (-0.0901) — identical to baseline.
+- driver.py: the NameError is GONE. The traced run now executes the
+  whole module — 77 events collected in-process (44 ASSIGN incl. the
+  ctypes `_fields_` class-body assignments, 8 FUNCTION_CALL/ENTER
+  and 8 CALL_END/LEAVE pairs, 1 IF_TEST) — and terminates at
+  driver.py's own `if __name__ == "__main__": sys.exit(main())`
+  entry with SystemExit exit code 2, because main() is an argparse
+  CLI whose required positional `rom` is not supplied. A direct
+  untraced `python3 driver.py` with no arguments exits 2 the same
+  way, so the tracer is now faithful to the real run; the CLI
+  surfaces that SystemExit line instead of a scan document. This is
+  a separate, pre-existing tracer semantic (it execs the target as
+  __main__), NOT the ctypes bug, and no scan-document numbers are
+  claimed for driver.py. Stated plainly: of the four files, three
+  scan clean end-to-end and driver.py's tracer crash is fixed, with
+  its scan terminating at the program's own CLI entry exactly as an
+  untraced run does.
+
+## Addendum 10 — 9E9F CLEARED, east exit to 9F11 (11 Dec 2026, Andy's order "lets see if you can get past 9e9f", SNES9x VOLT chat)
+
+The block was never the west C-mass. Key facts established live:
+- PLM $EF23 at tile (69,41) is the MORPH BALL itself (item PLM list), already collected (items $09A4 = 0x4).
+- The west C-mass (cols 51-63, rows 40-43, type C shot blocks, BTS 09) does not break from the east face: point-blank shots spawn the projectile INSIDE the block (spawn (1009,694) in tile (63,42)) where it freezes as a dud, and shots from further east in earlier sessions were fired facing EAST (sub72 save faces east) or with name-keyed script dicts (run_frames scripts take button IDs, not names — name sets are silently no-ops).
+- The real route is EAST under the cage: lone type-C shot block at tile (77,44) plugs the row-44 morph tunnel under the cage (cols 74-84). Standing gun (Y 694, row 43) hits the cage wall; a CROUCHED shot (Samus at (1211,699)->704) at row 44 broke it on the 3rd shot. Continued DOWN pressure morphed her, she rolled the tunnel east to x1339, stood, walked/hopped east past the elevator shaft to the east door at x~2029, shot it, room transition fired.
+- Verified settled result (states/volt_past_9e9f.state, reloaded and run 120 frames): room 0x9F11 (Construction Zone), Samus (43,139), game state 8, ENERGY 99/99, items 0x4 (Morph Ball). No damage, no deaths.
+- Intermediate checkpoints: states/volt_tunnel_open.state (tunnel shot open, morphed at (1211,713)), states/volt_tunnel_east.state (tunnel east end, (1339,713)), states/volt_east_door.state (east door face, (1981,651)).
+- Driver lesson (again, sharper): run_frames() script dicts take numeric button IDs only; hold() takes names. Two of this session's failed shot tests were name-keyed scripts — no-ops, not game refusals.
+
+## Addendum 11 — 9F11 descended, MISSILES acquired, return climb parked at Floor B (11 Dec 2026, Andy's "continue on", SNES9x VOLT chat)
+
+- 9F11 (Construction Zone) descent: down-shots (jump + DOWN+X in air) broke the row-10 bridge (tile (6,10)) and row-12 plug (tile (7,12)); dropped the west shaft, morph-rolled the row-25 tunnel under the pillar, exited the bottom west door to A107.
+- A107 (Chozo missile room): jump shot broke the orb (tile (4,7): C -> B), missile tank collected. MISSILES 5/5, ENERGY 99/99.
+- ITEM MESSAGE LESSON (load-bearing): the "MISSILE" acquisition message dismisses with START, in-session only. A state saved while the message is up (states/volt_missiles.state) reloads with the message PERMANENTLY stuck — no button dismisses it, frames byte-identical, jumps dead. All "stunted jump" states this session (row21/onplatform descendants of volt_missiles) trace to that corrupted save. Clean chain rebuilt: states/volt_missiles_clean.state (A107, 5/5, message dismissed via START before saving; jump verified 139->84).
+- Return climb (clean chain, all verified live): A107 east door -> 9F11 bottom alcove -> morph roll under pillar -> shaft-base jump through the row-21 gap (drift west) -> row-21 floor -> running jump east over the shaft -> west jump onto the row-16 platform (from east segment, start x~212). Checkpoints: volt_9f11_bottom_clean / volt_9f11_row21_clean / volt_9f11_eastseg / volt_9f11_onplatform_clean / volt_9f11_ledge_clean.
+- OPEN PROBLEM — Floor B (row-12 slab) crossing, platform -> top chamber: the slab is 48 px above the row-16 platform; Samus's standing box nearly fills it, so any jump from the platform bonks the slab underside (measured rise 8-15 px at every platform x). Row-12 gaps at cols 4-5 (west) and 10-11 (east); east gap is capped by row-11 copy tiles (jump from platform east rises only to y220). West gap IS passable: from the west ledge (feet 288) a spin jump east rises through it (apex centre y188) but she slides down the col-6 face (pose 0x19 spin, x pinned 91, ~27 frames) and drops east onto the platform. Wall-jump stance pose 0x51 was observed once in the bottom shaft (contact at (155,344) while rising, A held) but launches were weak (~24 px) and the stance never engaged on the gap face. Next attempts should target: wall jump off the col-6 face during the slide, or a braked gap jump landing the row-12 west segment (cols 0-3, top y192).
+- Pink door (9F11 top east, needs missiles) still ahead once Floor B is crossed; beyond it 9F64.
+
+## Addendum 12 — framepair brick + Andy's freeze ruling (11 Dec 2026, ~19:40 AEDT, voice)
+- Benchmarks (measured live): core steps 908 fps (600 frames in 0.66 s vs the game's 60 fps); frame_rgb 28.1 ms; save_screenshot PNG 32 ms; vision.report (RAM) ~0 ms. The emulator is not the bottleneck — Samus's image looks are.
+- framepair.py built at Andy's order ("start basic, two frames together"): captures frame A, runs an input batch, captures frame B, stitches side by side (yellow divider) into ONE PNG — one look reads the whole move.
+- Acceptance test (test_framepair.py): 4/4 PASS — geometry (516x224 pair from 256x224 frames); idle pair mean abs diff 0.260 (< 2.0); move pair (RIGHT x14) 1.025 (> 1.0); determinism — identical sha256 across runs.
+- ANDY'S RULING: frame pair is enough for now. NO random experimentation on the perception layer until he has a clearer abstract in his head — unknown territory, and he does not want the build messed up before it goes to GitHub. Further perception work waits for his design.

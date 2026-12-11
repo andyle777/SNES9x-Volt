@@ -1,0 +1,8 @@
+SNES9x VOLT 0.5 (renamed from "SNES9X AI Build" by Andy, 11 Dec 2026)
+
+Components:
+core   -- Snes9x 1.63 libretro built from source (fork/src @ f79edac), swapped into bin/snes9x_libretro.so; stock buildbot binary preserved alongside. Verified 6/6 against stock, pixel-identical render.
+driver -- driver.py: headless ctypes libretro frontend, stdlib only -- frame capture to PNG, scripted joypad input (run_frames / hold / tap / parse_script), save states via retro_serialize.
+vision -- vision.py: perception layer -- WRAM report (room, position, energy), enemy structs from $0F78, annotated captures, room renderer, watched_run; v0.5 adds in-memory PNG capture at compress_level=1 (upscale last) and the ChangeGate mean-abs-diff change/stuck gate.
+hands  -- hands.py (new in 0.5): the batch-command contract over driver.py -- {seq, button set, frames capped at 120} in, {seq, frames_advanced, terminal report} receipt out; stale sequence numbers rejected unexecuted.
+fx     -- fx.py (new in 0.5): Tier 2 vector tracker, the generalised FX layer v1 -- greedy nearest-neighbour tracks over vision detections (enemies + Samus), EMA-smoothed velocities, 5-frame coast; emits {id, x, y, vx, vy, age, confidence} per frame.
