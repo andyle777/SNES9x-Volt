@@ -435,3 +435,11 @@ The block was never the west C-mass. Key facts established live:
 - framepair.py built at Andy's order ("start basic, two frames together"): captures frame A, runs an input batch, captures frame B, stitches side by side (yellow divider) into ONE PNG — one look reads the whole move.
 - Acceptance test (test_framepair.py): 4/4 PASS — geometry (516x224 pair from 256x224 frames); idle pair mean abs diff 0.260 (< 2.0); move pair (RIGHT x14) 1.025 (> 1.0); determinism — identical sha256 across runs.
 - ANDY'S RULING: frame pair is enough for now. NO random experimentation on the perception layer until he has a clearer abstract in his head — unknown territory, and he does not want the build messed up before it goes to GitHub. Further perception work waits for his design.
+
+## Addendum 13 — T2 intent motor built and verified locally (12 Dec 2026, Andy's tap, SNES9x VOLT chat)
+
+- Leia Intent Motor Library stage T2 implemented in hands.py: walk_to_x / brake / stop as closed loops over WRAM position reads, micro-batches under the T1 contract, intent receipts in the session log, statuses ok / failed_blocked / failed_fell / failed_budget / rejected_invalid, budgets capped at INTENT_MAX_FRAMES=1800. NOT pushed; VERSION stays 0.5.
+- test_t2_motor.py: 11/11 PASS (6 stub contract tests + 5 live on volt_9f11_onplatform_clean.state read-only: walk left ok (126,235) 32f; walk right ok (147,235) 45f; brake and stop end in measured standstills; edge walk failed_fell).
+- Controller lessons measured live: bang-bang stepping oscillates around the target (600-frame budget burned); a released Samus at full walk speed coasts ~14 px in 6 frames (slid off the platform east edge 151->165) — arrival must counter-hold, not release.
+- Incidental fix in vision.py: the retro_get_memory_data restype guard checked for None, but an unbound CDLL function defaults restype to c_int, so the guard never fired and Vision only worked when callers set it first (framepair.py pattern). Guard now treats c_int as unset. Leia's wider WRAM-pointer finding stays open.
+- Regression baseline-identical: verify_fork 6/6, test_t1_hardening 14/14, test_framepair 4/4. Report: ~/workspace/emulation/t2-motor-report.md.

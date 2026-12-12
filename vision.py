@@ -83,12 +83,17 @@ class Vision:
     def __init__(self, core):
         self.core = core
         lib = core.lib
-        if not hasattr(lib.retro_get_memory_data, "restype") or \
-                lib.retro_get_memory_data.restype is None:
-            import ctypes
-            lib.retro_get_memory_data.restype = \
-                ctypes.POINTER(ctypes.c_ubyte * 0x20000)
-        self._ram = lib.retro_get_memory_data(2).contents
+        import ctypes
+        fn = lib.retro_get_memory_data
+        # An unbound CDLL function defaults restype to c_int, NOT
+        # None -- the old `restype is None` guard never fired, so
+        # Vision only worked when the caller (framepair.py, session
+        # scripts) had set the pointer restype first. Treat the c_int
+        # default as unset and bind the WRAM pointer type here.
+        # (Found by test_t2_motor.py, 12 Dec 2026.)
+        if getattr(fn, "restype", None) in (None, ctypes.c_int):
+            fn.restype = ctypes.POINTER(ctypes.c_ubyte * 0x20000)
+        self._ram = fn(2).contents
 
     # -- raw reads ---------------------------------------------------------
 
