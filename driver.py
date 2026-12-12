@@ -22,8 +22,10 @@ Button names: B Y SELECT START UP DOWN LEFT RIGHT A X L R L2 R2 L3 R3
 import argparse
 import ctypes
 import json
+import os
 import struct
 import sys
+import tempfile
 import zlib
 from ctypes import (CFUNCTYPE, POINTER, Structure, c_bool, c_char_p, c_double,
                     c_float, c_int, c_int16, c_size_t, c_uint, c_uint16,
@@ -132,6 +134,24 @@ LOG_CB = CFUNCTYPE(None, c_int, c_char_p)
 
 
 # ---------------------------------------------------------------------------
+# errors
+# ---------------------------------------------------------------------------
+
+
+class StaleFrameError(RuntimeError):
+    """The captured framebuffer predates the most recent load_state().
+
+    After a state load, the bytes in frame_raw still belong to the
+    pre-load game state while RAM already describes the restored one,
+    so frame_rgb() (and everything built on it: pixel_at,
+    save_screenshot) raises this instead of returning visual evidence
+    that contradicts the restored state. Run at least one frame
+    (run_frames / hold / tap) to render a fresh frame; the driver
+    never advances frames on its own to clear the flag.
+    """
+
+
+# ---------------------------------------------------------------------------
 # PNG writer (stdlib only)
 # ---------------------------------------------------------------------------
 
@@ -195,6 +215,8 @@ class LibretroCore:
         self.frame_width = 0
         self.frame_height = 0
         self.frame_count = 0
+        self._frame_stale = False  # True from load_state() to next render
+        self._closed = False
         self.current_buttons = set()
         self.av_info = None
         self.system_info = None
@@ -341,6 +363,7 @@ class LibretroCore:
         self.frame_raw = buf
         self.frame_width = width
         self.frame_height = height
+        self._frame_stale = False  # a real render: frame matches the core
 
     def _audio_sample(self, left, right):
         pass
@@ -421,7 +444,16 @@ class LibretroCore:
             self.run_frames(wait_frames)
 
     def frame_rgb(self):
-        """Return (width, height, rgb_bytes) for the latest frame."""
+        """Return (width, height, rgb_bytes) for the latest frame.
+
+        Raises StaleFrameError if a state was loaded since the last
+        rendered frame: the captured framebuffer still shows the
+        pre-load state (see load_state)."""
+        if self._frame_stale:
+            raise StaleFrameError(
+                "framebuffer is stale: a state was loaded after the "
+                "last rendered frame; run at least one frame before "
+                "reading the framebuffer")
         w, h = self.frame_width, self.frame_height
         if w == 0 or h == 0:
             raise RuntimeError("no frame captured yet")
@@ -457,14 +489,33 @@ class LibretroCore:
         return write_png(path, w, h, rgb)
 
     def save_state(self, path):
+        """Serialize the current state to `path`, atomically: the
+        bytes go to a temp file in the same directory, are fsynced,
+        and are then os.replace()d onto the target, so a crash or a
+        partial write can never leave a truncated state at `path`.
+        Same bytes and format as a direct write; only HOW the file
+        lands changes, never WHEN a save happens."""
         size = self.lib.retro_serialize_size()
         if size == 0:
             raise RuntimeError("core reported serialize size 0")
         buf = ctypes.create_string_buffer(size)
         if not self.lib.retro_serialize(buf, size):
             raise RuntimeError("retro_serialize failed")
-        with open(path, "wb") as fh:
-            fh.write(buf.raw)
+        directory = os.path.dirname(os.path.abspath(path))
+        fd, tmp = tempfile.mkstemp(dir=directory, prefix=".volt-state-",
+                                   suffix=".tmp")
+        try:
+            with os.fdopen(fd, "wb") as fh:
+                fh.write(buf.raw)
+                fh.flush()
+                os.fsync(fh.fileno())
+            os.replace(tmp, path)
+        except BaseException:
+            try:
+                os.unlink(tmp)
+            except OSError:
+                pass
+            raise
         return size
 
     def load_state(self, path):
@@ -473,12 +524,21 @@ class LibretroCore:
         buf = ctypes.create_string_buffer(data, len(data))
         if not self.lib.retro_unserialize(buf, len(data)):
             raise RuntimeError("retro_unserialize failed")
+        # The captured framebuffer still shows the pre-load game; it
+        # must not be read as evidence about the restored state until
+        # a new frame renders (frame_rgb raises StaleFrameError).
+        self._frame_stale = True
         return len(data)
 
     def state_size(self):
         return self.lib.retro_serialize_size()
 
     def close(self):
+        """Idempotent: a second close() is a no-op (retro_deinit runs
+        exactly once)."""
+        if self._closed:
+            return
+        self._closed = True
         if self._game_loaded:
             self.lib.retro_unload_game()
             self._game_loaded = False
