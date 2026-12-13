@@ -55,6 +55,30 @@ walk success), "failed_budget" (frame budget exhausted) and
 measure position, so without a Vision there is nothing to close the
 loop with). Budgets are hard-capped at INTENT_MAX_FRAMES.
 
+T3 (stage 3): jump_arc / spin_jump / wall_jump / land_at -- the
+vertical half of the library, built for the 9F11 Floor B crossing.
+Same closed-loop pattern, plus one more WRAM read: the pose byte
+(vision.report()["pose_raw"], byte 0 = $0A1C). The pose values the
+T3 intents rely on were measured live in this harness, not taken
+from a RAM map on faith: 0x19 = spin jump facing right, 0x1A = spin
+jump facing left (probes, 14 Dec 2026; Addendum 11 recorded 0x19
+for the 9F11 col-6 face slide), 0x84 = wall jump off a right-hand
+wall (measured 14 Dec 2026: the launch pose on every kick, full
+76 px rise off the 9F11 shaft wall). CORRECTION to Addendum 11:
+0x51 is NOT a wall-jump stance -- frame-by-frame traces (14 Dec
+2026) show it belongs to the normal-jump family (seen rising and
+falling in normal jumps; a from-standstill jump rises as 0x30
+first), and it overlays wall contact for as long as A stays
+held. The Addendum's single "stance" observation was a normal
+jump beside a wall, and its "weak launches" were ordinary jump
+drift. Leia's spin-first mechanics were right; the stance
+reading was not. In this ROM's
+control config A is jump and B is dash (logs/verification.md
+passim). "failed_fell" generalises at T3: an intent that ends with
+Samus grounded more than 8 px below her starting level, or driven
+off an edge mid-intent, reports it -- where she landed is in the
+receipt.
+
 Stdlib only, same as driver.py. driver.py's primitives (hold,
 run_frames) are reused as-is, never rewritten.
 """
@@ -341,3 +365,647 @@ class Hands:
                                             start_pos)
         return self._intent_receipt("stop", "failed_budget",
                                     start_frame, start_pos)
+
+    # -- T3 intent primitives ----------------------------------------------
+    # The jump family: closed loops over position reads plus the
+    # pose byte. Pose values measured live (see module docstring):
+    # spin jump 0x19 (facing right) / 0x1A (facing left), wall jump
+    # 0x84 (right-hand wall). Vertical velocity is derived from
+    # per-frame y deltas, the same way T2 derives horizontal
+    # velocity from x.
+
+    SPIN_POSE = {"RIGHT": 0x19, "LEFT": 0x1A}
+    WALL_JUMP_POSE = 0x84   # observed on kicks off a right-hand wall
+
+    def _pose(self):
+        """Samus's pose byte ($0A1C, byte 0 of vision's raw pose
+        block), or None without a Vision."""
+        if self.vision is None:
+            return None
+        raw = self.vision.report()["pose_raw"]
+        if not raw:
+            return None
+        return bytes.fromhex(raw)[0]
+
+    def _creep_to_x(self, target_x, tolerance, ground_y, start_frame,
+                    budget, settle_frames):
+        """Ground arrival creep -- walk_to_x's arrival mode, factored
+        for the T3 landing intents: counter-hold momentum at
+        |v| >= 1.5 px/frame (releasing is not braking, T2 lesson 2),
+        creep 1 frame at a time below that, claim success only on a
+        measured standstill within tolerance+2 of the target on
+        ground_y. Returns "ok" / "failed_blocked" / "failed_fell",
+        or None when the budget runs out first."""
+        stall = 0
+        last_x, last_frame = self._pos()[0], self.core.frame_count
+        while self.core.frame_count - start_frame < budget:
+            x, y = self._pos()
+            if abs(y - ground_y) > 8:
+                return "failed_fell"
+            now = self.core.frame_count
+            dt = now - last_frame
+            v = (x - last_x) / dt if dt > 0 else 0.0
+            last_x, last_frame = x, now
+            dx = x - target_x
+            if abs(v) >= 1.5:
+                self._step(["LEFT" if v > 0 else "RIGHT"], 1)
+                continue
+            if abs(dx) <= tolerance:
+                settled, x2 = self._settled(settle_frames)
+                if settled and abs(x2 - target_x) <= tolerance + 2 and \
+                        abs(self._pos()[1] - ground_y) <= 8:
+                    return "ok"
+                if settled:
+                    self._step(["RIGHT" if x2 < target_x else "LEFT"], 1)
+                    stall = 0
+                    last_x, last_frame = self._pos()[0], \
+                        self.core.frame_count
+                continue
+            self._step(["RIGHT" if dx < 0 else "LEFT"], 1)
+            if self._pos()[0] == x:
+                stall += 1
+                if stall >= 30:
+                    return "failed_blocked"
+            else:
+                stall = 0
+        return None
+
+    def jump_arc(self, direction=None, target_x=None, max_frames=360,
+                 tolerance=6, min_rise=20, settle_frames=6):
+        """One controlled jump: A (jump) held to the apex, then
+        released; optionally steered toward target_x in the air and
+        corrected by a ground creep after touchdown.
+
+        "ok": she left the ground, rose at least min_rise px, and
+        landed back within 8 px of her starting level (and, with a
+        target, settled within tolerance of it). "failed_blocked":
+        she never left the ground, or the rise stayed under min_rise
+        -- a bonked ceiling, e.g. the 9F11 row-12 slab measured from
+        the platform below it (rise 8-15 px, Addendum 11).
+        "failed_fell": she landed more than 8 px below her start.
+        "failed_budget": the budget ran out mid-arc."""
+        start_frame = self.core.frame_count
+        start_pos = self._pos()
+        extra = {"direction": direction, "target_x": target_x,
+                 "tolerance": tolerance}
+        if start_pos is None or \
+                direction not in (None, "LEFT", "RIGHT") or \
+                (target_x is not None and
+                 (not isinstance(target_x, int) or
+                  isinstance(target_x, bool) or
+                  not 0 <= target_x <= 0xFFFF)) or \
+                not isinstance(max_frames, int) or max_frames < 1 or \
+                not isinstance(tolerance, int) or tolerance < 0 or \
+                not isinstance(min_rise, int) or min_rise < 0 or \
+                not isinstance(settle_frames, int) or settle_frames < 1:
+            return self._intent_receipt("jump_arc", "rejected_invalid",
+                                        start_frame, start_pos, extra)
+        budget = min(max_frames, INTENT_MAX_FRAMES)
+        start_y = start_pos[1]
+
+        def spent():
+            return self.core.frame_count - start_frame >= budget
+
+        def steer(with_jump):
+            btns = []
+            if target_x is not None:
+                dx = self._pos()[0] - target_x
+                if abs(dx) > tolerance:
+                    btns.append("RIGHT" if dx < 0 else "LEFT")
+            elif direction is not None:
+                btns.append(direction)
+            if with_jump:
+                btns.append("A")
+            return btns
+
+        # rise: hold jump + steering until the apex (y increasing
+        # for 2 consecutive frames after a real rise), capped at a
+        # 90-frame hold -- past that a held A buys nothing.
+        min_y = start_y
+        prev_y = start_y
+        rise_stall = 0
+        while not spent():
+            self._step(steer(True), 1)
+            y = self._pos()[1]
+            min_y = min(min_y, y)
+            if y > prev_y and min_y < start_y - 2:
+                rise_stall += 1
+                if rise_stall >= 2:
+                    break
+            else:
+                rise_stall = 0
+            prev_y = y
+            if self.core.frame_count - start_frame >= 90:
+                break
+        extra["apex_y"] = min_y
+        extra["apex_rise"] = start_y - min_y
+        if min_y >= start_y - 2:
+            self._step([], settle_frames)
+            return self._intent_receipt("jump_arc", "failed_blocked",
+                                        start_frame, start_pos, extra)
+        # fall: steer without jump until y is stable = landed (only
+        # counted once she is measurably falling, so the apex plateau
+        # cannot fake a landing).
+        still = 0
+        prev_y = self._pos()[1]
+        landed_y = None
+        falling = False
+        while not spent():
+            self._step(steer(False), 1)
+            y = self._pos()[1]
+            if y > min_y + 4:
+                falling = True
+            if falling and y == prev_y:
+                still += 1
+                if still >= 4:
+                    landed_y = y
+                    break
+            else:
+                still = 0
+            prev_y = y
+        if landed_y is None:
+            return self._intent_receipt("jump_arc", "failed_budget",
+                                        start_frame, start_pos, extra)
+        if extra["apex_rise"] < min_rise:
+            self._step([], settle_frames)
+            return self._intent_receipt("jump_arc", "failed_blocked",
+                                        start_frame, start_pos, extra)
+        if landed_y > start_y + 8:
+            return self._intent_receipt("jump_arc", "failed_fell",
+                                        start_frame, start_pos, extra)
+        if target_x is not None and \
+                abs(self._pos()[0] - target_x) > tolerance:
+            res = self._creep_to_x(target_x, tolerance, landed_y,
+                                   start_frame, budget, settle_frames)
+            if res is not None:
+                return self._intent_receipt("jump_arc", res,
+                                            start_frame, start_pos,
+                                            extra)
+            return self._intent_receipt("jump_arc", "failed_budget",
+                                        start_frame, start_pos, extra)
+        self._step([], settle_frames)
+        return self._intent_receipt("jump_arc", "ok", start_frame,
+                                    start_pos, extra)
+
+    def spin_jump(self, direction, max_frames=360, runup_frames=14,
+                  settle_frames=6):
+        """A running jump in `direction`, with the spin state
+        VERIFIED from WRAM: "ok" only when the direction's spin pose
+        (0x19 right / 0x1A left) was actually observed while she was
+        airborne. A jump that leaves the ground without ever showing
+        the spin pose (run-up too short, ran into a wall first) is
+        "failed_blocked" with spin_verified False in the receipt --
+        the input pattern alone never counts. Running off an edge
+        during the run-up is "failed_fell". The arc runs to a landing
+        so the receipt's end_pos is where she actually came down,
+        which may be a lower floor: the jump is the intent, the
+        landing place is reported, not hidden."""
+        start_frame = self.core.frame_count
+        start_pos = self._pos()
+        extra = {"direction": direction, "spin_verified": False}
+        if start_pos is None or \
+                direction not in ("LEFT", "RIGHT") or \
+                not isinstance(max_frames, int) or max_frames < 1 or \
+                not isinstance(runup_frames, int) or runup_frames < 0 or \
+                not isinstance(settle_frames, int) or settle_frames < 1:
+            return self._intent_receipt("spin_jump", "rejected_invalid",
+                                        start_frame, start_pos, extra)
+        budget = min(max_frames, INTENT_MAX_FRAMES)
+        start_y = start_pos[1]
+        spin_pose = self.SPIN_POSE[direction]
+
+        def spent():
+            return self.core.frame_count - start_frame >= budget
+
+        for _ in range(runup_frames):
+            if spent():
+                return self._intent_receipt("spin_jump",
+                                            "failed_budget",
+                                            start_frame, start_pos,
+                                            extra)
+            self._step([direction], 1)
+            if self._pos()[1] > start_y + 8:
+                return self._intent_receipt("spin_jump", "failed_fell",
+                                            start_frame, start_pos,
+                                            extra)
+        # jump: A added while the direction stays held
+        spin_seen = False
+        airborne = False
+        min_y = self._pos()[1]
+        prev_y = min_y
+        rise_stall = 0
+        jump_start = self.core.frame_count
+        while not spent():
+            self._step([direction, "A"], 1)
+            y = self._pos()[1]
+            if self._pose() == spin_pose:
+                spin_seen = True
+            if y < start_y - 2:
+                airborne = True
+            min_y = min(min_y, y)
+            if y > prev_y and min_y < start_y - 2:
+                rise_stall += 1
+                if rise_stall >= 2:
+                    break
+            else:
+                rise_stall = 0
+            prev_y = y
+            if self.core.frame_count - jump_start >= 90:
+                break
+        extra["apex_y"] = min_y
+        extra["apex_rise"] = start_y - min_y
+        if not airborne:
+            self._step([], settle_frames)
+            extra["spin_verified"] = spin_seen
+            return self._intent_receipt("spin_jump", "failed_blocked",
+                                        start_frame, start_pos, extra)
+        # fall: direction held for spin drift until she lands
+        still = 0
+        prev_y = self._pos()[1]
+        falling = False
+        landed = False
+        while not spent():
+            self._step([direction], 1)
+            y = self._pos()[1]
+            if self._pose() == spin_pose:
+                spin_seen = True
+            if y > min_y + 4:
+                falling = True
+            if falling and y == prev_y:
+                still += 1
+                if still >= 4:
+                    landed = True
+                    break
+            else:
+                still = 0
+            prev_y = y
+        extra["spin_verified"] = spin_seen
+        if not landed:
+            return self._intent_receipt("spin_jump", "failed_budget",
+                                        start_frame, start_pos, extra)
+        self._step([], settle_frames)
+        if spin_seen:
+            return self._intent_receipt("spin_jump", "ok", start_frame,
+                                        start_pos, extra)
+        return self._intent_receipt("spin_jump", "failed_blocked",
+                                    start_frame, start_pos, extra)
+
+    def wall_jump(self, wall_side, max_frames=600, max_kicks=3):
+        """Wall jump off the wall on Samus's `wall_side`.
+
+        Mechanics measured live in this harness (14 Dec 2026,
+        probes on the 9F11 west gap and shaft; Leia's spin-first
+        note in leia-review-0.5-2026-12-12.md pointed the way):
+        spin jump into the wall and keep pressing toward it --
+        contact is x pinned while airborne. Then hold AWAY: she
+        turns in place against the wall (pose flips to the away
+        spin) but stays in contact for the first few frames. Only
+        after at least 3 away frames does a jump press fire the
+        kick -- pressing A during the turn is eaten by the turn
+        (away+0/1/2 frames all measured dead). The kick shows pose
+        0x84 (right-hand wall) and launches her up and away: a full
+        76 px rise off the 9F11 shaft wall. There is no separate
+        stance pose: Addendum 11's 0x51 "stance" is a normal jump's
+        falling pose (see the module docstring correction).
+
+        Phases: engage (run-up to full walk speed, |dx| >= 3
+        px/frame, jump from a grounded read, A held to the apex),
+        press (hold toward until spin contact), turn (hold away
+        >= 3 frames, still in contact), kick (A with away held,
+        A kept held -- a released A cuts the launch like any
+        jump), rise (away + A held to the kick's apex; steering
+        back toward the wall mid-rise re-pins her and kills the
+        rise, measured 18 px vs 76 px).
+        "ok" when a kick produces a measured rise of at least 16 px
+        from the kick point. "failed_blocked": no spin / no contact
+        / kicks spent without a launch / grounded back at her
+        starting level. "failed_fell": grounded below it."""
+        start_frame = self.core.frame_count
+        start_pos = self._pos()
+        extra = {"wall_side": wall_side, "kicks": 0}
+        if start_pos is None or \
+                wall_side not in ("LEFT", "RIGHT") or \
+                not isinstance(max_frames, int) or max_frames < 1 or \
+                not isinstance(max_kicks, int) or max_kicks < 1:
+            return self._intent_receipt("wall_jump", "rejected_invalid",
+                                        start_frame, start_pos, extra)
+        budget = min(max_frames, INTENT_MAX_FRAMES)
+        start_y = start_pos[1]
+        toward = wall_side
+        away = "LEFT" if wall_side == "RIGHT" else "RIGHT"
+        spin_pose = self.SPIN_POSE[toward]
+
+        def spent():
+            return self.core.frame_count - start_frame >= budget
+
+        def grounded_fail(y):
+            return "failed_fell" if y > start_y + 8 else "failed_blocked"
+
+        if self._pose() in self.SPIN_POSE.values():
+            # already spinning (chained from a spin jump or a
+            # previous kick): go straight to pressing into the
+            # wall. The press phase only counts contact in the
+            # spin pose FOR THIS WALL, so an opposite-facing spin
+            # at entry is fine -- pressing toward the wall flips
+            # it within a few frames.
+            phase = "press"
+        else:
+            phase = "engage"
+        phase_frames = 0
+        kicks = 0
+        contact_still = 0
+        ground_still = 0
+        engage_min_y = start_y
+        engage_stall = 0
+        jump_fired = False
+        wall_x = None
+        kick_x = kick_y = min_y = None
+        prev_x, prev_y = start_pos
+        rise_stall = 0
+        while not spent():
+            x, y = self._pos()
+            pose = self._pose()
+            # grounded resolution: y stable across 5 consecutive
+            # top-of-loop reads (exactly one step apart) in the
+            # press phase, or a landing below the start level in
+            # engage, means she is back on a floor and the wall was
+            # never engaged. (Not applied while engage is jumping:
+            # a jump start legitimately sits at ground y briefly,
+            # and the run-up is ground by definition.)
+            if y == prev_y:
+                ground_still += 1
+            else:
+                ground_still = 0
+            if ground_still >= 5 and phase in ("engage", "press",
+                                               "turn") and \
+                    (phase != "engage" or y > start_y + 8):
+                return self._intent_receipt(
+                    "wall_jump", grounded_fail(y), start_frame,
+                    start_pos, extra)
+            if phase == "engage":
+                # run toward the wall until she is measurably moving
+                # (a facing turn eats the first frames; a fixed
+                # run-up under-runs it), then add the jump -- and
+                # KEEP it held to the apex. Releasing A early cuts
+                # the jump at the knees (measured from the 9F11
+                # ledge: A released as the spin pose appeared ->
+                # ~0 px of rise, spin gone again on the lip floor
+                # 15 frames later, no wall ever engaged).
+                trigger = phase_frames >= 24 or \
+                    (phase_frames >= 5 and abs(x - prev_x) >= 3)
+                # |dx| >= 3 px/frame: full walk speed (the accel
+                # curve passes 2 early; 3 is the top). The jump's
+                # arc -- and therefore the height at which she
+                # meets the wall -- is set by this speed: a slower
+                # trigger meets the 9F11 shaft tile ~10 px lower,
+                # and a kick pressed after its bottom edge (centre
+                # y ~275) is dead (all measured).
+                if jump_fired:
+                    # A stays held to the apex (see the header
+                    # comment: an early release cuts the jump).
+                    self._step([toward, "A"], 1)
+                    engage_min_y = min(engage_min_y, y)
+                    # apex detection is pure physics (y fell after
+                    # a real rise): the pose byte cannot be trusted
+                    # here -- with A held, a spin slide against the
+                    # wall reads 0x51, not the spin pose (measured).
+                    if engage_min_y < start_y - 4 and \
+                            y > engage_min_y:
+                        engage_stall += 1
+                    else:
+                        engage_stall = 0
+                    jumped = engage_stall >= 2
+                elif trigger and y != prev_y and y > start_y + 6:
+                    # she left the start floor before a grounded
+                    # jump could trigger (ran off a lip): A now
+                    # would be wasted in the air, and a held A on
+                    # landing produces a NORMAL jump -- no spin,
+                    # no wall jump (measured from the 9F11 ledge).
+                    # Abort honestly; let the caller reposition.
+                    return self._intent_receipt(
+                        "wall_jump", "failed_blocked", start_frame,
+                        start_pos, extra)
+                elif trigger and y == prev_y:
+                    # grounded (a flat read): jump now. On a slope
+                    # step (y != prev_y by 1) the trigger waits for
+                    # the next flat read instead of jumping mid-
+                    # step or mid-fall.
+                    jump_fired = True
+                    self._step([toward, "A"], 1)
+                    jumped = False
+                else:
+                    self._step([toward], 1)
+                    jumped = False
+                phase_frames += 1
+                if jumped:
+                    phase, phase_frames = "press", 0
+                    contact_still = 0
+                    ground_still = 0  # run-up reads are ground
+                    # reads; press counts its own stillness
+                elif phase_frames > 110:
+                    return self._intent_receipt(
+                        "wall_jump", "failed_blocked", start_frame,
+                        start_pos, extra)
+            elif phase == "press":
+                self._step([toward], 1)
+                phase_frames += 1
+                if pose == spin_pose and x == prev_x and y != prev_y:
+                    # pinned against the wall while airborne AND
+                    # spinning: the slide. Contact in a non-spin fall
+                    # does not count -- there is no wall jump out of
+                    # it (measured: the kick press is simply eaten
+                    # and she falls). y == prev_y is ground, handled
+                    # above.
+                    contact_still += 1
+                    if contact_still >= 2:
+                        # 2 frames, not more: a short wall (the
+                        # 9F11 row-16 tile is 16 px tall, ~6 frames
+                        # of slide at full fall speed) is already
+                        # half gone by the time a 4-frame count
+                        # finishes, and the kick then fires into
+                        # open air below it (measured).
+                        wall_x = x
+                        phase, phase_frames = "turn", 0
+                else:
+                    contact_still = 0
+                if phase_frames > 180:
+                    return self._intent_receipt(
+                        "wall_jump", "failed_blocked", start_frame,
+                        start_pos, extra)
+            elif phase == "turn":
+                if phase_frames >= 3:
+                    # 3 away frames done (the measured minimum: the
+                    # turn eats the first ~3, and a jump press during
+                    # them is wasted). Kick now, while she is still
+                    # in contact -- unless she already drifted off.
+                    # A real wall holds x to ~1 px; a 3+ px drift
+                    # means the "contact" was open air (falling
+                    # straight at the wall's x below its bottom).
+                    if wall_x is not None and abs(x - wall_x) > 2:
+                        phase, phase_frames = "press", 0
+                        contact_still = 0
+                    else:
+                        phase, phase_frames = "kick", 0
+                    prev_x, prev_y = x, y
+                    continue
+                self._step([away], 1)
+                phase_frames += 1
+                if phase_frames > 10:
+                    phase, phase_frames = "press", 0
+                    contact_still = 0
+            elif phase == "kick":
+                if phase_frames == 0:
+                    kicks += 1
+                    extra["kicks"] = kicks
+                    kick_x, kick_y = x, y
+                    min_y = y
+                    rise_stall = 0
+                    kick_blown = False
+                # A stays HELD through the kick, exactly like a
+                # jump: the kick pose (0x84) fires on a 1-frame
+                # press too, but the launch velocity is cut to
+                # ~nothing when A is released immediately
+                # (measured: 0x84 at the wall, 0 px of rise, three
+                # kicks in a row; the same kick with A held rose
+                # 76 px).
+                self._step([away, "A"], 1)
+                phase_frames += 1
+                ny = self._pos()[1]
+                min_y = min(min_y, ny)
+                if ny > kick_y + 4:
+                    # she fell well below the kick point: the kick
+                    # did not take. Anything rising after this is
+                    # a landing re-jump on the held A, not a wall
+                    # kick -- do not let the launch check below
+                    # mistake it for one.
+                    kick_blown = True
+                launched = not kick_blown and \
+                    (self._pose() == self.WALL_JUMP_POSE or
+                     (ny < kick_y - 3 and
+                      abs(self._pos()[0] - kick_x) >= 2))
+                if launched:
+                    phase, phase_frames = "rise", 0
+                    rise_apex = False
+                elif phase_frames > 12:
+                    if kicks >= max_kicks:
+                        return self._intent_receipt(
+                            "wall_jump", "failed_blocked", start_frame,
+                            start_pos, extra)
+                    phase, phase_frames = "press", 0
+                    contact_still = 0
+            elif phase == "rise":
+                # AWAY + A held to the kick's apex: the launch
+                # carries her up and away from the wall, and
+                # steering back toward it mid-rise re-pins her
+                # against it and kills the rise (measured: 18 px
+                # with toward-steering vs 76 px holding away).
+                # After the apex she may drift back toward the
+                # wall for a chain, but the success check below
+                # normally returns before that matters.
+                if rise_apex:
+                    self._step([toward], 1)
+                else:
+                    self._step([away, "A"], 1)
+                phase_frames += 1
+                ny = self._pos()[1]
+                if ny < min_y:
+                    min_y = ny
+                    rise_stall = 0
+                elif ny > min_y:
+                    # descending after the apex
+                    rise_stall += 1
+                    rise_apex = True
+                if rise_stall >= 2:
+                    # The kick's full arc is spent (A was held to
+                    # this apex -- returning mid-rise at the 16 px
+                    # threshold would strand the caller with the
+                    # rise's remaining velocity cut by the A
+                    # release, measured: 55 px of rise still in
+                    # hand, 3 px realised). Only now judge it.
+                    if kick_y - min_y >= 16:
+                        extra["kick_y"] = kick_y
+                        extra["apex_y"] = min_y
+                        return self._intent_receipt(
+                            "wall_jump", "ok", start_frame,
+                            start_pos, extra)
+                    # a weak kick. Re-engage if kicks remain.
+                    if kicks >= max_kicks:
+                        return self._intent_receipt(
+                            "wall_jump", "failed_blocked",
+                            start_frame, start_pos, extra)
+                    phase, phase_frames = "press", 0
+                    contact_still = 0
+            prev_x, prev_y = x, y
+        return self._intent_receipt("wall_jump", "failed_budget",
+                                    start_frame, start_pos, extra)
+
+    def land_at(self, target_x, max_frames=600, tolerance=3,
+                settle_frames=6):
+        """Land on target_x: steer toward it while airborne, then
+        run the ground arrival creep on touchdown (counter-hold
+        against momentum -- a released Samus coasts ~14 px in 6
+        frames, T2 lesson 2, and a landing is exactly where that
+        coast throws her off a ledge). "ok" on a measured standstill
+        within tolerance of the target on the touchdown level.
+        Called while standing, it is just the arrival creep on the
+        current floor. "failed_fell": she slips off the touchdown
+        level twice, or the creep drops her. "failed_blocked": the
+        creep is pinned (a wall at the target's floor).
+        "failed_budget": still airborne, or still creeping, when the
+        budget runs out."""
+        start_frame = self.core.frame_count
+        start_pos = self._pos()
+        extra = {"target_x": target_x, "tolerance": tolerance}
+        if start_pos is None or \
+                not isinstance(target_x, int) or \
+                isinstance(target_x, bool) or \
+                not 0 <= target_x <= 0xFFFF or \
+                not isinstance(max_frames, int) or max_frames < 1 or \
+                not isinstance(tolerance, int) or tolerance < 0 or \
+                not isinstance(settle_frames, int) or settle_frames < 1:
+            return self._intent_receipt("land_at", "rejected_invalid",
+                                        start_frame, start_pos, extra)
+        budget = min(max_frames, INTENT_MAX_FRAMES)
+
+        def spent():
+            return self.core.frame_count - start_frame >= budget
+
+        slips = 0
+        still = 0
+        prev_y = start_pos[1]
+        while not spent():
+            x, y = self._pos()
+            if y == prev_y:
+                still += 1
+            else:
+                still = 0
+            prev_y = y
+            if still >= 4:
+                # touchdown (or she was standing all along)
+                res = self._creep_to_x(target_x, tolerance, y,
+                                       start_frame, budget,
+                                       settle_frames)
+                if res == "ok":
+                    return self._intent_receipt(
+                        "land_at", "ok", start_frame, start_pos, extra)
+                if res == "failed_fell":
+                    slips += 1
+                    if slips >= 2:
+                        return self._intent_receipt(
+                            "land_at", "failed_fell", start_frame,
+                            start_pos, extra)
+                    still = 0
+                    prev_y = self._pos()[1]
+                    continue
+                if res is not None:
+                    return self._intent_receipt(
+                        "land_at", res, start_frame, start_pos, extra)
+                return self._intent_receipt(
+                    "land_at", "failed_budget", start_frame, start_pos,
+                    extra)
+            dx = x - target_x
+            btns = [] if abs(dx) <= tolerance else \
+                ["RIGHT" if dx < 0 else "LEFT"]
+            self._step(btns, 1)
+        return self._intent_receipt("land_at", "failed_budget",
+                                    start_frame, start_pos, extra)
