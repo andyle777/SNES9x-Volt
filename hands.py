@@ -79,6 +79,44 @@ Samus grounded more than 8 px below her starting level, or driven
 off an edge mid-intent, reports it -- where she landed is in the
 receipt.
 
+T4 (stage 4): cross_door -- door traversal, horizontal doors
+only. Closed loop over the same WRAM reads plus two more that
+already existed in vision: the room id and game state
+(report()["room"] / ["game_state"]), and the missile count
+(vision.u16($09C6), the address the Zebes trek scripts verified
+against the HUD). The crossing pattern was measured live on all
+four doors reachable from Andy's checkpoints (14 Dec 2026,
+build/t4_probe2.py): drive into the door face until x stalls,
+fire ONE beam shot from the stall point (she is already facing
+the door -- she drove into it), and she advances ~17 px into
+the doorway and stalls once more at its inner edge; a second
+cycle carries her through and the transition fires. During
+the transition the game state reads 11 for ~115-125 frames
+while the room scrolls; the intent issues no inputs until the
+room id has changed AND the game state is back to 8, then
+proves a standstill before claiming ok. Which weapon a door
+answers to is determined behaviourally, never assumed: if
+beam shots open it, it is a beam door; if two beam cycles
+produce no advance, the intent escalates to missiles -- a
+missile door in this game costs MISSILE_DOOR_COST (5) hits,
+the whole current rack, so the escalation is a ladder of up
+to 5 missile cycles, stopping the moment one advances her
+(SELECT selects missiles in this save's control config --
+verified live 14 Dec 2026: a SELECT-then-fire probe dropped
+the count 5 -> 4 while an unselected fire left it at 5).
+If the rack holds less than the cost at that decision point,
+the receipt is the hard refusal "rejected_insufficient_ammo"
+-- no missile is spent discovering the rack is short. If
+nothing advances her, the door is "undetermined" and the
+receipt is a failure, not a guess. Every receipt carries a
+"stage" (approach / open / transition / arrival-verify)
+naming the phase it ended in, and an optional expect_room
+has the arrival verified against the caller's destination,
+not just any room change. Vertical doors are rejected_invalid:
+no vertical door is reachable from Andy's checkpoints (9E9F's
+entrance hatch is one-way, T3 revalidation), so an untested
+vertical path is not shipped.
+
 Stdlib only, same as driver.py. driver.py's primitives (hold,
 run_frames) are reused as-is, never rewritten.
 """
@@ -1009,3 +1047,309 @@ class Hands:
             self._step(btns, 1)
         return self._intent_receipt("land_at", "failed_budget",
                                     start_frame, start_pos, extra)
+
+    # -- T4 intent primitive -----------------------------------------------
+    # Door traversal. Composes the drive discipline of the T2/T3
+    # loops (micro-batches under the T1 contract, stall detection
+    # from position reads) with two reads vision already had: the
+    # room id and the game state. No locomotion is re-implemented:
+    # the approach IS the drive loop below, and the settle proof is
+    # _settled(), the same measurement stop() makes.
+
+    A_MISSILES = 0x09C6   # current missile count (trek-verified)
+
+    # A pink/red door in this game takes 5 missile hits to
+    # open -- exactly the whole current rack (5 max, Addendum
+    # 11). The escalation ladder and the insufficiency refusal
+    # are both priced against this constant.
+    MISSILE_DOOR_COST = 5
+
+    def _room_state(self):
+        """(room_id, game_state) from WRAM, or (None, None)
+        without a Vision (or when the report carries neither)."""
+        if self.vision is None:
+            return (None, None)
+        r = self.vision.report()
+        return (r.get("room"), r.get("game_state"))
+
+    def _missiles(self):
+        """Current missile count, or None when it cannot be read:
+        the live Vision exposes u16(); a stub Vision may carry a
+        "missiles" report field instead."""
+        if self.vision is None:
+            return None
+        u16 = getattr(self.vision, "u16", None)
+        if callable(u16):
+            try:
+                return u16(self.A_MISSILES)
+            except Exception:
+                pass
+        m = self.vision.report().get("missiles")
+        return m if isinstance(m, int) and not isinstance(m, bool) \
+            else None
+
+    def cross_door(self, direction, max_frames=900, settle_frames=6,
+                   stall_after=10, allow_missile=True,
+                   expect_room=None):
+        """Cross the door in `direction` ("LEFT" / "RIGHT") and
+        settle in the next room.
+
+        Phases (all measured live 14 Dec 2026 on the four doors
+        reachable from Andy's checkpoints -- 9F11 west door,
+        9E9F east door, A107 east door, 9F11 bottom-alcove west
+        door):
+          drive   -- walk in `direction` until x stalls against
+                     the closed door cap (or the room changes
+                     under her because the door stood open).
+          opener  -- one shot from the stall point, facing the
+                     door (she drove into it, so she is facing
+                     it; a 1-frame direction tap re-faces her
+                     first in case a prior slide turned her).
+                     A beam shot that opens the cap lets her
+                     advance ~17 px into the doorway, where she
+                     stalls once more at its inner edge; the next
+                     cycle carries her through. Point-blank fire
+                     at a door cap works -- Addendum 10's dud
+                     lesson was about shot BLOCKS, a different
+                     tile, and the door measurements here (4 of 4
+                     doors, shots fired at the face) override it
+                     for doors.
+          ride    -- once the room id changes, the game state
+                     reads 11 for ~115-125 frames of scroll.
+                     NO inputs are issued: the loop steps empty
+                     batches until the room id differs from the
+                     start AND the game state is 8 again.
+          settle  -- _settled() must prove a standstill in the
+                     new room.
+        "ok" requires BOTH the changed room id AND the measured
+        standstill -- and, when expect_room is given, that the
+        changed id IS expect_room (a crossing into any other
+        room is "failed_blocked" at stage "transition": she
+        went somewhere, just not where the caller sent her).
+        The weapon is determined behaviourally: beam cycles
+        that advance her make it a beam door ("opener" / "door"
+        = "beam"); two consecutive beam cycles with no advance
+        escalate to a missile ladder of up to MISSILE_DOOR_COST
+        cycles (SELECT selects missiles in this save's config,
+        trek-verified live; SELECT again afterwards deselects,
+        so later beam cycles stay beam) when allow_missile is
+        true -- the ladder stops at the first cycle that
+        advances her, and a missile that opens the door makes
+        "opener" / "door" = "missile", with missiles_before /
+        missiles_after in the receipt accounting every spent
+        missile. If the rack holds less than MISSILE_DOOR_COST
+        at the escalation point, the receipt is
+        "rejected_insufficient_ammo": beam has demonstrably
+        failed, a missile door costs more than the rack holds,
+        and no missile is spent finding that out. If no cycle
+        ever advances her, the receipt is "failed_blocked" with
+        "door" = "undetermined" -- the intent never guesses a
+        door type it could not observe. Every receipt carries
+        "stage" -- "approach" (driving, no opener cycle yet),
+        "open" (opener cycles), "transition" (riding the
+        scroll), "arrival-verify" (the settle proof) -- naming
+        the phase the intent ended in. "failed_budget": the
+        budget ran out in any phase. "rejected_invalid": no
+        Vision / no room read, a direction other than LEFT or
+        RIGHT (vertical doors are out of scope -- see the
+        module docstring), an expect_room that is malformed or
+        equals the current room, or malformed arguments."""
+        start_frame = self.core.frame_count
+        start_pos = self._pos()
+        start_room, _ = self._room_state()
+        extra = {"direction": direction, "start_room": start_room,
+                 "end_room": start_room, "opener": None,
+                 "door": "undetermined", "shots_fired": 0,
+                 "stage": "approach", "expect_room": expect_room,
+                 "missiles_required": self.MISSILE_DOOR_COST,
+                 "missiles_before": self._missiles(),
+                 "missiles_after": None}
+        if start_pos is None or start_room is None or \
+                direction not in ("LEFT", "RIGHT") or \
+                not isinstance(max_frames, int) or max_frames < 1 or \
+                not isinstance(settle_frames, int) or \
+                settle_frames < 1 or \
+                not isinstance(stall_after, int) or stall_after < 1 or \
+                (expect_room is not None and
+                 (not isinstance(expect_room, int) or
+                  isinstance(expect_room, bool) or
+                  not 0 <= expect_room <= 0xFFFF or
+                  expect_room == start_room)):
+            return self._intent_receipt("cross_door",
+                                        "rejected_invalid",
+                                        start_frame, start_pos, extra)
+        budget = min(max_frames, INTENT_MAX_FRAMES)
+        sign = 1 if direction == "RIGHT" else -1
+
+        def spent():
+            return self.core.frame_count - start_frame >= budget
+
+        def finish(status):
+            extra["end_room"] = self._room_state()[0]
+            extra["missiles_after"] = self._missiles()
+            return self._intent_receipt("cross_door", status,
+                                        start_frame, start_pos,
+                                        extra)
+
+        def fire_cycle(weapon):
+            """One opener shot + an advance test. Returns
+            "changed" (the room flipped), "advanced" (she moved
+            past the stall point -- the cap opened), "stuck"
+            (no advance: the shot did not open what she faces),
+            or "budget"."""
+            extra["stage"] = "open"
+            stall_x = self._pos()[0]
+            if weapon == "missile":
+                self._step(["SELECT"], 2)   # select missiles
+                self._step([], 4)
+            self._step([direction], 1)      # face the door
+            self._step(["X"], 2)            # fire
+            extra["shots_fired"] += 1
+            self._step([], 6)
+            if weapon == "missile":
+                # deselect again (only missiles are owned, so
+                # SELECT cycles missiles -> none): later beam
+                # cycles must stay beam, or the accounting lies.
+                self._step(["SELECT"], 2)
+                self._step([], 4)
+            for _ in range(20):
+                if spent():
+                    return "budget"
+                self._step([direction], 2)
+                if self._room_state()[0] != start_room:
+                    return "changed"
+            nx = self._pos()[0]
+            return "advanced" if (nx - stall_x) * sign > 2 \
+                else "stuck"
+
+        # -- drive + opener --------------------------------------
+        beam_cycles = 0
+        stuck_streak = 0
+        missile_tried = False
+        last_x = start_pos[0]
+        still = 0
+        changed = False
+        while not spent():
+            self._step([direction], 2)
+            if self._room_state()[0] != start_room:
+                changed = True
+                break
+            x = self._pos()[0]
+            if x == last_x:
+                still += 2
+            else:
+                still = 0
+            last_x = x
+            if still < stall_after:
+                continue
+            still = 0
+            # stalled against something. Decide the weapon from
+            # what has been OBSERVED, not from a door table.
+            if not missile_tried and allow_missile and \
+                    stuck_streak >= 2:
+                missiles = self._missiles()
+                if missiles is not None and \
+                        missiles < self.MISSILE_DOOR_COST:
+                    # Beam has demonstrably failed (two cycles,
+                    # no advance): what she faces answers to
+                    # missiles or to nothing she carries, and a
+                    # missile door costs MISSILE_DOOR_COST --
+                    # more than the rack holds. Hard refusal,
+                    # receipt-level: no missile is spent finding
+                    # out the rack is short.
+                    return finish("rejected_insufficient_ammo")
+                if missiles is not None:
+                    # The ladder: missile cycles until one
+                    # advances her, the crossing fires, or the
+                    # full door cost is spent. A pink door takes
+                    # every one of the MISSILE_DOOR_COST hits;
+                    # a door that opens mid-ladder stops the
+                    # spending there.
+                    missile_tried = True
+                    ladder = "stuck"
+                    for _ in range(self.MISSILE_DOOR_COST):
+                        res = fire_cycle("missile")
+                        if res == "budget":
+                            return finish("failed_budget")
+                        if res in ("changed", "advanced"):
+                            ladder = res
+                            break
+                    if ladder == "changed":
+                        extra["opener"] = "missile"
+                        extra["door"] = "missile"
+                        changed = True
+                        break
+                    if ladder == "advanced":
+                        extra["opener"] = "missile"
+                        extra["door"] = "missile"
+                        stuck_streak = 0
+                        last_x = self._pos()[0]
+                        continue
+                    # Full cost spent, still stuck: not a door
+                    # these weapons open. Fall through to beam
+                    # cycles until they are exhausted too.
+                    stuck_streak = 0
+                    continue
+                # Missile count unreadable: the escalation
+                # cannot be priced, so it is not attempted;
+                # beam cycles run to their own verdict below.
+            if beam_cycles >= 6:
+                # six shot cycles (three times the measured two)
+                # with no crossing: a wall, not a door.
+                return finish("failed_blocked")
+            res = fire_cycle("beam")
+            beam_cycles += 1
+            if res == "changed":
+                # a crossing during a beam cycle's advance test
+                # is the beam's work -- unless a missile already
+                # opened this door and the advance is just the
+                # doorway finishing (the missile stays the
+                # opener of record; accounting must not rewrite
+                # it).
+                if extra["opener"] is None:
+                    extra["opener"] = "beam"
+                    extra["door"] = "beam"
+                changed = True
+                break
+            if res == "budget":
+                return finish("failed_budget")
+            if res == "advanced":
+                if extra["opener"] is None:
+                    extra["opener"] = "beam"
+                    extra["door"] = "beam"
+                stuck_streak = 0
+            else:
+                stuck_streak += 1
+            last_x = self._pos()[0]
+        if not changed:
+            return finish("failed_budget")
+
+        # -- ride the transition out, hands off ------------------
+        extra["stage"] = "transition"
+        while not spent():
+            self._step([], 5)
+            room, game_state = self._room_state()
+            if room != start_room and game_state == 8:
+                break
+        else:
+            return finish("failed_budget")
+        if self._room_state()[0] == start_room:
+            # defensive: the ride only ends on a changed room;
+            # a revert would mean the transition never happened.
+            return finish("failed_blocked")
+        if expect_room is not None and \
+                self._room_state()[0] != expect_room:
+            # She crossed -- into the wrong room. The crossing
+            # is real (end_room says where she is); the caller's
+            # destination check is what failed.
+            return finish("failed_blocked")
+
+        # -- settle proof in the new room -------------------------
+        extra["stage"] = "arrival-verify"
+        for _ in range(12):
+            if spent():
+                break
+            settled, _ = self._settled(settle_frames)
+            if settled:
+                return finish("ok")
+        return finish("failed_budget")
