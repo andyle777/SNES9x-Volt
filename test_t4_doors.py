@@ -266,13 +266,16 @@ def stub_tests():
           % (r["status"], r["opener"], r["missiles_before"],
              r["missiles_after"], r["end_room"]))
 
-    # missile door, empty rack -> failed_blocked, undetermined
+    # missile door, empty rack -> the hard refusal
+    # (Addendum 18: a rack below MISSILE_DOOR_COST at the
+    # escalation point is rejected_insufficient_ammo)
     h, core, w = sim_hands(door_kind="missile", missiles=0)
     r = h.cross_door("RIGHT")
-    check("stub: missile door no missiles blocked",
-          r["status"] == "failed_blocked"
+    check("stub: missile door no missiles refused",
+          r["status"] == "rejected_insufficient_ammo"
           and r["door"] == "undetermined" and r["opener"] is None
-          and r["end_room"] == 0x9F11,
+          and r["end_room"] == 0x9F11
+          and r["missiles_after"] == 0,
           "status=%s door=%s frames=%d"
           % (r["status"], r["door"], r["frames_advanced"]))
 
