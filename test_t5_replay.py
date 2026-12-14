@@ -163,7 +163,11 @@ def main():
           "status=%s divs=%s" % (v6["status"], v6["divergences"][:2]))
 
     bad_op = copy.deepcopy(rec_b)
-    bad_op["ops"][1]["name"] = "morph"  # a Leia primitive, unbuilt
+    # T6 note (14 Dec 2026): this fixture originally used "morph"
+    # as the unbuilt intent; T6 BUILT morph, so the fixture now
+    # uses a name that is still unbuilt. The check's semantics
+    # are unchanged: an unknown intent is flagged, not run.
+    bad_op["ops"][1]["name"] = "moonwalk"  # unbuilt
     v7 = rp.replay(core, vis, bad_op)
     check("divergence: unknown intent flagged, not run",
           v7["status"] == "diverged"

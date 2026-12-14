@@ -78,6 +78,7 @@ INTENT_NAMES = frozenset([
     "walk_to_x", "brake", "stop",
     "jump_arc", "spin_jump", "wall_jump", "land_at",
     "cross_door",
+    "morph", "unmorph", "roll_to_x",
 ])
 
 # Receipt fields that describe what an intent measurably did, when
@@ -88,7 +89,11 @@ INTENT_NAMES = frozenset([
 # start) carry the same information deterministically.
 EXTRA_KEYS = ("stage", "door", "missiles_before", "missiles_after",
               "end_room", "apex_y", "apex_rise", "kick_y", "kicks",
-              "spin_verified")
+              "spin_verified",
+              # T6 evidence fields: the transformation state the
+              # morph-family receipts verify (movement type, Y
+              # radius, form label, airborne flag).
+              "move_type", "y_radius", "form", "airborne")
 
 A_MISSILES = 0x09C6  # the address cross_door reads (hands.py T4)
 

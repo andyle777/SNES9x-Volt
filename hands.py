@@ -119,6 +119,27 @@ no vertical door is reachable from Andy's checkpoints (9E9F's
 entrance hatch is one-way, T3 revalidation), so an untested
 vertical path is not shipped.
 
+T6 (Morph Ball and Contact Physics; Leia's proposal in
+leia-review-2026-12-14.md, Andy's authorization 14 Dec 2026):
+morph / unmorph / roll_to_x, plus a contact-physics experiment.
+The transformation state is read from the game's own WRAM, never
+assumed from the input: the movement-type byte $0A1F (pose block
+byte 3 -- standing 0, running 1, normal jump 2, spin 3, morph
+ball on ground 4, crouching 5, morph ball airborne 8, morph
+shift 15; values measured live 14 Dec 2026) and the Y radius
+$0B00 (standing 21, crouch 16, spin 12, ball 7 -- the collision
+half-height, measured live standing/crouched/morphed on the
+same floor: centre y 139 / 144 / 153, feet constant). A morph
+receipt is "ok" only when both reads say ball. Leia's fourth
+fall discriminator (P.JBoy: $0DC6/$0DC7/$0DBA collision bytes,
+$0B36 direction, $0B2C/$0B2E native Y speed) was tested at
+intent-terminal sampling and did NOT separate slope descent
+from free fall -- the collision bytes read 0 in 100% of samples
+at 2-frame and 1-frame cadence, and the native speed grows on
+the identical gravity curve in both cases (slope descent in
+this engine is a caught fall). Report-only: the audit's ratchet
+rule stands in walk_to_x and roll_to_x alike (Addendum 21).
+
 Stdlib only, same as driver.py. driver.py's primitives (hold,
 run_frames) are reused as-is, never rewritten.
 """
@@ -1434,3 +1455,425 @@ class Hands:
             if settled:
                 return finish("ok")
         return finish("failed_budget")
+
+    # -- T6 intent primitives ----------------------------------------------
+    # Morph Ball and Contact Physics (Leia's proposal, Andy's
+    # authorization, 14 Dec 2026). Three independent primitives in
+    # the library's style: morph() / unmorph() / roll_to_x(). The
+    # transformation is VERIFIED from the game's own state -- the
+    # movement-type byte ($0A1F) and the Y radius ($0B00) -- never
+    # assumed from the input pattern: a DOWN tap that the game
+    # ignored (or ate as a crouch) is not a morph, and the receipt
+    # says so. Measured state table (live, 14 Dec 2026, probes
+    # build/t6_probe1.py / t6_probe2.py):
+    #   standing   move 0,  y_radius 21 (airborne 19), centre +0
+    #   crouching  move 5,  y_radius 16, centre +5
+    #   spin       move 3,  y_radius 12 (at wall contact)
+    #   ball       move 4 (ground) / 8 (air) / 15 (shift),
+    #              y_radius 7, centre +14 on the same floor
+    # Ball physics, measured: top roll speed ~3.3 px/frame after a
+    # ~10-frame accel; a released ball stops dead (0 px of coast
+    # over 60 frames from full speed -- unlike standing Samus,
+    # whose ~14 px coast shaped walk_to_x's arrival mode); the
+    # ball rolls down slopes freely (move reads 8 on steep ones,
+    # so groundedness in ball form is judged from the y trace,
+    # exactly as walk_to_x judges it standing).
+
+    A_MOVE_TYPE = 0x0A1F   # movement type (pose block byte 3)
+    A_Y_RADIUS = 0x0B00    # collision half-height in px
+    BALL_Y_RADIUS = 7
+    BALL_MOVES = (4, 8, 15)        # ground / airborne / shifting
+    MOVE_BALL_GROUND = 4
+
+    def _move_type(self):
+        """Samus's movement type ($0A1F), or None when it cannot
+        be read: the live Vision exposes u8(); a stub Vision may
+        carry the pose block in report() instead (byte 3)."""
+        if self.vision is None:
+            return None
+        u8 = getattr(self.vision, "u8", None)
+        if callable(u8):
+            try:
+                return u8(self.A_MOVE_TYPE)
+            except Exception:
+                pass
+        raw = self.vision.report().get("pose_raw")
+        if raw:
+            try:
+                return bytes.fromhex(raw)[3]
+            except Exception:
+                return None
+        return None
+
+    def _y_radius(self):
+        """Samus's collision half-height ($0B00), or None when it
+        cannot be read (no u8() on the Vision)."""
+        if self.vision is None:
+            return None
+        u8 = getattr(self.vision, "u8", None)
+        if callable(u8):
+            try:
+                return u8(self.A_Y_RADIUS)
+            except Exception:
+                return None
+        return None
+
+    def _in_ball(self, move, yrad):
+        """Verified ball form: BOTH the movement type and the
+        radius must say ball -- either alone can transiently
+        agree mid-shift (probe 2: the first airborne DOWN tap
+        read move 2 with radius 10, neither ball value)."""
+        return move in self.BALL_MOVES and yrad == self.BALL_Y_RADIUS
+
+    def _form_extra(self, extra):
+        move, yrad = self._move_type(), self._y_radius()
+        extra["move_type"] = move
+        extra["y_radius"] = yrad
+        extra["form"] = "ball" if self._in_ball(move, yrad) else \
+            {0: "standing", 1: "running", 5: "crouched"}.get(
+                move, "unmorphed")
+        return extra
+
+    def morph(self, max_frames=240, settle_frames=6):
+        """Morph into the ball. DOWN taps (3 frames pressed, 3
+        released) are issued one at a time, and after each tap
+        the state is polled for up to 10 frames: "ok" only when
+        the movement type AND the Y radius both read ball
+        (move 4/8/15, radius 7) -- the tap count varies with the
+        entry state (measured: 2 taps from standing via crouch,
+        1 tap from the crouch-exit transition, 2 in plain or
+        spin air, 1 during a wall kick's rise), so the loop is
+        driven by the verification, not by a fixed pattern.
+        Called while airborne, it morphs in the air: the receipt
+        is "ok" with "airborne" True and the ball state verified
+        mid-flight (she lands as a ball). Called already in ball
+        form, it proves the state over a short release and
+        returns "ok". "failed_blocked": the taps were spent and
+        the state never read ball. "rejected_invalid": no Vision,
+        or the verification reads are unavailable -- an intent
+        that cannot verify the transformation does not claim it.
+        """
+        start_frame = self.core.frame_count
+        start_pos = self._pos()
+        extra = {"airborne": False}
+        if start_pos is None or self._move_type() is None or \
+                self._y_radius() is None or \
+                not isinstance(max_frames, int) or max_frames < 1 or \
+                not isinstance(settle_frames, int) or \
+                settle_frames < 1:
+            return self._intent_receipt("morph", "rejected_invalid",
+                                        start_frame, start_pos,
+                                        self._form_extra(extra))
+        budget = min(max_frames, INTENT_MAX_FRAMES)
+        entry_move = self._move_type()
+        grounded_entry = entry_move in (0, 1, 5)
+
+        def spent():
+            return self.core.frame_count - start_frame >= budget
+
+        def ball():
+            return self._in_ball(self._move_type(), self._y_radius())
+
+        def verified():
+            """Ball state verified; on a grounded entry, first
+            poll through the morph shift (the shift hop reads
+            move 15/8 for a few frames) until she is rolling on
+            the ground (move 4) -- the caller's morph happened
+            on the ground and the receipt should land there.
+            On an airborne entry the first verified ball read
+            IS the result (airborne True)."""
+            if grounded_entry and \
+                    self._move_type() != self.MOVE_BALL_GROUND:
+                for _ in range(45):
+                    if spent() or \
+                            self._move_type() == self.MOVE_BALL_GROUND:
+                        break
+                    self._step([], 1)
+            extra["airborne"] = \
+                self._move_type() != self.MOVE_BALL_GROUND
+            return self._intent_receipt(
+                "morph", "ok", start_frame, start_pos,
+                self._form_extra(extra))
+
+        if ball():
+            self._step([], settle_frames)
+            if ball():
+                return verified()
+        for _ in range(6):
+            if spent():
+                break
+            self._step(["DOWN"], 3)
+            self._step([], 3)
+            for _ in range(10):
+                if spent():
+                    break
+                if ball():
+                    return verified()
+                self._step([], 1)
+        if spent():
+            return self._intent_receipt(
+                "morph", "failed_budget", start_frame, start_pos,
+                self._form_extra(extra))
+        return self._intent_receipt(
+            "morph", "failed_blocked", start_frame, start_pos,
+            self._form_extra(extra))
+
+    def unmorph(self, max_frames=300, settle_frames=6):
+        """Unmorph back to full height. UP taps are issued and
+        the state is polled after each: success is the movement
+        type leaving the ball family AND the Y radius restored
+        (>= 16). The game's unmorph lands her CROUCHED (radius
+        16, measured); a second UP tap stands her up (radius
+        21), and the intent takes it when it works -- the
+        receipt's "form" says which state she ended in.
+        "failed_no_headroom": she is grounded in ball form
+        (move 4), genuine UP taps were issued, and the state
+        never changed -- the game refuses to stand her where
+        the ceiling is too low (a 1-tile tunnel), and that
+        refusal is the receipt, not a hang and not a false ok.
+        Called airborne in ball form, the intent first waits
+        for the landing (UP does nothing in the air), then
+        applies the same test on the ground. Called when she
+        is not in ball form at all, the goal state already
+        holds and is verified: "ok", zero transformation
+        needed. "rejected_invalid": no Vision / unreadable
+        state / bad arguments."""
+        start_frame = self.core.frame_count
+        start_pos = self._pos()
+        extra = {}
+        if start_pos is None or self._move_type() is None or \
+                self._y_radius() is None or \
+                not isinstance(max_frames, int) or max_frames < 1 or \
+                not isinstance(settle_frames, int) or \
+                settle_frames < 1:
+            return self._intent_receipt("unmorph", "rejected_invalid",
+                                        start_frame, start_pos,
+                                        self._form_extra(extra))
+        budget = min(max_frames, INTENT_MAX_FRAMES)
+
+        def spent():
+            return self.core.frame_count - start_frame >= budget
+
+        def ball():
+            return self._in_ball(self._move_type(), self._y_radius())
+
+        if not ball():
+            self._step([], 2)
+            if not ball():
+                return self._intent_receipt(
+                    "unmorph", "ok", start_frame, start_pos,
+                    self._form_extra(extra))
+        # airborne ball: wait for the ground (move 4) -- an UP
+        # tap in the air is not an unmorph attempt and is never
+        # counted as one.
+        while not spent() and self._move_type() != self.MOVE_BALL_GROUND:
+            if not ball():
+                break
+            self._step([], 2)
+        if not ball():
+            return self._intent_receipt(
+                "unmorph", "ok", start_frame, start_pos,
+                self._form_extra(extra))
+        if spent():
+            return self._intent_receipt(
+                "unmorph", "failed_budget", start_frame, start_pos,
+                self._form_extra(extra))
+        # grounded ball: genuine UP taps, state polled after each
+        for _ in range(3):
+            if spent():
+                break
+            self._step(["UP"], 3)
+            self._step([], 3)
+            for _ in range(24):
+                if spent():
+                    break
+                if not ball() and (self._y_radius() or 0) >= 16:
+                    break
+                self._step([], 1)
+            if not ball() and (self._y_radius() or 0) >= 16:
+                break
+        if ball():
+            if spent():
+                return self._intent_receipt(
+                    "unmorph", "failed_budget", start_frame,
+                    start_pos, self._form_extra(extra))
+            return self._intent_receipt(
+                "unmorph", "failed_no_headroom", start_frame,
+                start_pos, self._form_extra(extra))
+        # she is out of the ball, crouched (move 5, radius 16)
+        # by the game's own unmorph: one more UP tap stands her
+        # (measured). The unmorph animation passes through
+        # transient movement values before the crouch settles,
+        # so poll for the crouch (tapping UP once it shows)
+        # rather than checking once. If she never stands, the
+        # crouch is still a truthful unmorphed end state and
+        # the receipt's "form" says so.
+        tapped = False
+        for _ in range(60):
+            if spent() or self._move_type() == 0:
+                break
+            if self._move_type() == 5 and not tapped:
+                tapped = True
+                self._step(["UP"], 3)
+                self._step([], 3)
+                continue
+            self._step([], 1)
+        self._step([], settle_frames)
+        return self._intent_receipt(
+            "unmorph", "ok", start_frame, start_pos,
+            self._form_extra(extra))
+
+    def roll_to_x(self, target_x, max_frames=600, tolerance=2,
+                  step=2, stall_after=30, settle_frames=6):
+        """Roll (in ball form) to target_x on the current ground
+        level: walk_to_x's closed loop, in the form the tunnel
+        takes. Precondition, verified before a single frame
+        runs: she is in ball form (movement type + radius) --
+        anything else is "rejected_invalid" with zero frames;
+        call morph() first. Called while the ball is airborne
+        (move 8), the intent waits for the landing before
+        driving. Arrival differs from walk_to_x's on measured
+        ball physics: a released ball stops dead (0 px coast
+        over 60 frames from full speed, probe 1), so arrival
+        releases to brake instead of counter-holding -- the
+        counter-hold walk_to_x needs would roll her backwards.
+        The fell watch is walk_to_x's audit rule, unchanged:
+        the level ratchets to any level she is vertically still
+        on for 3 reads (slopes are rolls, not falls), and a
+        descent past the 8 px band convicts "failed_fell" only
+        at free-fall speed (>= 5 px/frame; the same < ~60 px
+        blind spot applies, and Leia's native-speed candidate
+        does not close it -- Addendum 21). The settle proof
+        additionally requires the ball form intact (radius 7)
+        and y stable, not just x. "failed_blocked": x unchanged
+        for stall_after frames while driven (a wall, or a step
+        the ball cannot climb -- the ball has no jump).
+        "failed_budget": the budget ran out."""
+        start_frame = self.core.frame_count
+        start_pos = self._pos()
+        extra = {"target_x": target_x, "tolerance": tolerance}
+        move, yrad = self._move_type(), self._y_radius()
+        if start_pos is None or move is None or yrad is None or \
+                not isinstance(target_x, int) or \
+                isinstance(target_x, bool) or \
+                not 0 <= target_x <= 0xFFFF or \
+                not isinstance(max_frames, int) or max_frames < 1 or \
+                not isinstance(tolerance, int) or tolerance < 0 or \
+                not isinstance(step, int) or step < 1 or \
+                not isinstance(stall_after, int) or stall_after < 1 or \
+                not isinstance(settle_frames, int) or \
+                settle_frames < 1 or \
+                not self._in_ball(move, yrad):
+            return self._intent_receipt("roll_to_x",
+                                        "rejected_invalid",
+                                        start_frame, start_pos,
+                                        self._form_extra(extra))
+        budget = min(max_frames, INTENT_MAX_FRAMES)
+
+        def spent():
+            return self.core.frame_count - start_frame >= budget
+
+        def done(status):
+            return self._intent_receipt("roll_to_x", status,
+                                        start_frame, start_pos,
+                                        self._form_extra(extra))
+
+        # airborne ball: wait for the grounded roll (move 4
+        # with y still) before driving anywhere.
+        if move != self.MOVE_BALL_GROUND:
+            still = 0
+            prev_y = start_pos[1]
+            while not spent():
+                self._step([], 1)
+                x, y = self._pos()
+                if self._move_type() == self.MOVE_BALL_GROUND and \
+                        y == prev_y:
+                    still += 1
+                    if still >= 3:
+                        break
+                else:
+                    still = 0
+                prev_y = y
+            else:
+                return done("failed_budget")
+            if not self._in_ball(self._move_type(), self._y_radius()):
+                return done("failed_blocked")
+            start_pos = self._pos()
+
+        level_y = start_pos[1]
+        stall = 0
+        arrival = False
+        last_x, last_frame = start_pos[0], self.core.frame_count
+        prev_y = start_pos[1]
+        still = 0
+        while not spent():
+            x, y = self._pos()
+            now = self.core.frame_count
+            dt = now - last_frame
+            v = (x - last_x) / dt if dt > 0 else 0.0
+            last_x, last_frame = x, now
+            dy = y - prev_y
+            prev_y = y
+            if abs(y - level_y) > 8 and dt > 0 and \
+                    abs(dy) >= 5 * dt:
+                return done("failed_fell")
+            if dy == 0:
+                still += 1
+                if still >= 3:
+                    level_y = y
+            else:
+                still = 0
+            dx = x - target_x
+            if not arrival and abs(dx) <= max(tolerance + 2,
+                                             abs(v) * 6):
+                arrival = True
+            if arrival:
+                if abs(v) >= 1.5:
+                    # release brakes the ball (measured: no
+                    # coast) -- counter-holding would roll her
+                    # back past the target.
+                    self._step([], 1)
+                    continue
+                if abs(dx) <= tolerance:
+                    x0, y0 = self._pos()
+                    self._step([], settle_frames)
+                    x1, y1 = self._pos()
+                    if abs(x1 - x0) <= 1 and abs(y1 - y0) <= 1 and \
+                            abs(x1 - target_x) <= tolerance + 2 and \
+                            abs(y1 - level_y) <= 8 and \
+                            self._in_ball(self._move_type(),
+                                          self._y_radius()):
+                        return done("ok")
+                    if abs(x1 - x0) <= 1 and abs(y1 - y0) <= 1:
+                        self._step(
+                            ["RIGHT" if x1 < target_x else "LEFT"], 1)
+                        stall = 0
+                        p2 = self._pos()
+                        last_x, last_frame = p2[0], \
+                            self.core.frame_count
+                        prev_y = p2[1]
+                    continue
+                self._step(["RIGHT" if dx < 0 else "LEFT"], 1)
+                if self._pos()[0] == x:
+                    stall += 1
+                    if stall >= stall_after:
+                        return done("failed_blocked")
+                else:
+                    stall = 0
+                continue
+            if v != 0.0 and abs(v) > 0.6 and dx != 0 and \
+                    (v > 0) == (dx > 0):
+                # momentum away from the target: release kills
+                # it (ball braking), no counter-steer needed.
+                self._step([], 2)
+                continue
+            direction = "RIGHT" if dx < 0 else "LEFT"
+            n = step if abs(dx) > 16 else 1
+            self._step([direction], n)
+            if self._pos()[0] == x:
+                stall += n
+                if stall >= stall_after:
+                    return done("failed_blocked")
+            else:
+                stall = 0
+        return done("failed_budget")
