@@ -1,0 +1,181 @@
+{
+ "final": {
+  "energy": 99,
+  "frame_offset": 180,
+  "game_state": 8,
+  "missiles": 5,
+  "room": 40721,
+  "x": 94,
+  "y": 235
+ },
+ "format": "volt-replay",
+ "ops": [
+  {
+   "args": {
+    "target_x": 110
+   },
+   "at_frame": 0,
+   "index": 0,
+   "kind": "intent",
+   "name": "walk_to_x",
+   "outcome": {
+    "end": {
+     "energy": 99,
+     "frame_offset": 56,
+     "game_state": 8,
+     "missiles": 5,
+     "room": 40721,
+     "x": 110,
+     "y": 235
+    },
+    "end_pos": [
+     110,
+     235
+    ],
+    "frames_advanced": 56,
+    "start_pos": [
+     149,
+     235
+    ],
+    "status": "ok"
+   }
+  },
+  {
+   "args": {
+    "target_x": 147
+   },
+   "at_frame": 56,
+   "index": 1,
+   "kind": "intent",
+   "name": "walk_to_x",
+   "outcome": {
+    "end": {
+     "energy": 99,
+     "frame_offset": 92,
+     "game_state": 8,
+     "missiles": 5,
+     "room": 40721,
+     "x": 145,
+     "y": 235
+    },
+    "end_pos": [
+     145,
+     235
+    ],
+    "frames_advanced": 36,
+    "start_pos": [
+     110,
+     235
+    ],
+    "status": "ok"
+   }
+  },
+  {
+   "args": {},
+   "at_frame": 92,
+   "index": 2,
+   "kind": "intent",
+   "name": "jump_arc",
+   "outcome": {
+    "apex_rise": 8,
+    "apex_y": 227,
+    "end": {
+     "energy": 99,
+     "frame_offset": 121,
+     "game_state": 8,
+     "missiles": 5,
+     "room": 40721,
+     "x": 145,
+     "y": 235
+    },
+    "end_pos": [
+     145,
+     235
+    ],
+    "frames_advanced": 29,
+    "start_pos": [
+     145,
+     235
+    ],
+    "status": "failed_blocked"
+   }
+  },
+  {
+   "args": {
+    "direction": "LEFT"
+   },
+   "at_frame": 121,
+   "index": 3,
+   "kind": "intent",
+   "name": "spin_jump",
+   "outcome": {
+    "apex_rise": 15,
+    "apex_y": 220,
+    "end": {
+     "energy": 99,
+     "frame_offset": 172,
+     "game_state": 8,
+     "missiles": 5,
+     "room": 40721,
+     "x": 94,
+     "y": 235
+    },
+    "end_pos": [
+     94,
+     235
+    ],
+    "frames_advanced": 51,
+    "spin_verified": true,
+    "start_pos": [
+     145,
+     235
+    ],
+    "status": "ok"
+   }
+  },
+  {
+   "args": {},
+   "at_frame": 172,
+   "index": 4,
+   "kind": "intent",
+   "name": "stop",
+   "outcome": {
+    "end": {
+     "energy": 99,
+     "frame_offset": 180,
+     "game_state": 8,
+     "missiles": 5,
+     "room": 40721,
+     "x": 94,
+     "y": 235
+    },
+    "end_pos": [
+     94,
+     235
+    ],
+    "frames_advanced": 8,
+    "start_pos": [
+     94,
+     235
+    ],
+    "status": "ok"
+   }
+  }
+ ],
+ "session_id": "volt-t5",
+ "settle_frames": 30,
+ "start": {
+  "energy": 99,
+  "frame_offset": 0,
+  "game_state": 8,
+  "missiles": 5,
+  "room": 40721,
+  "x": 149,
+  "y": 235
+ },
+ "state": {
+  "path": "states/volt_9f11_onplatform_clean.state",
+  "sha256": "29eb8c3d812febff6f094171534e3272344147b94b3519983c3ddea57daf76df"
+ },
+ "version": 1
+}

@@ -1,0 +1,158 @@
+{
+ "final": {
+  "energy": 99,
+  "frame_offset": 494,
+  "game_state": 8,
+  "missiles": 0,
+  "room": 40721,
+  "x": 55,
+  "y": 139
+ },
+ "format": "volt-replay",
+ "ops": [
+  {
+   "args": {
+    "direction": "LEFT",
+    "expect_room": 40607
+   },
+   "at_frame": 0,
+   "index": 0,
+   "kind": "intent",
+   "name": "cross_door",
+   "outcome": {
+    "door": "beam",
+    "end": {
+     "energy": 99,
+     "frame_offset": 242,
+     "game_state": 8,
+     "missiles": 0,
+     "room": 40607,
+     "x": 1992,
+     "y": 651
+    },
+    "end_pos": [
+     1992,
+     651
+    ],
+    "end_room": 40607,
+    "frames_advanced": 242,
+    "missiles_after": 0,
+    "missiles_before": 0,
+    "stage": "arrival-verify",
+    "start_pos": [
+     43,
+     139
+    ],
+    "status": "ok"
+   }
+  },
+  {
+   "args": {},
+   "at_frame": 242,
+   "index": 1,
+   "kind": "intent",
+   "name": "stop",
+   "outcome": {
+    "end": {
+     "energy": 99,
+     "frame_offset": 250,
+     "game_state": 8,
+     "missiles": 0,
+     "room": 40607,
+     "x": 1992,
+     "y": 651
+    },
+    "end_pos": [
+     1992,
+     651
+    ],
+    "frames_advanced": 8,
+    "start_pos": [
+     1992,
+     651
+    ],
+    "status": "ok"
+   }
+  },
+  {
+   "args": {
+    "direction": "RIGHT",
+    "expect_room": 40721
+   },
+   "at_frame": 250,
+   "index": 2,
+   "kind": "intent",
+   "name": "cross_door",
+   "outcome": {
+    "door": "beam",
+    "end": {
+     "energy": 99,
+     "frame_offset": 486,
+     "game_state": 8,
+     "missiles": 0,
+     "room": 40721,
+     "x": 55,
+     "y": 139
+    },
+    "end_pos": [
+     55,
+     139
+    ],
+    "end_room": 40721,
+    "frames_advanced": 236,
+    "missiles_after": 0,
+    "missiles_before": 0,
+    "stage": "arrival-verify",
+    "start_pos": [
+     1992,
+     651
+    ],
+    "status": "ok"
+   }
+  },
+  {
+   "args": {},
+   "at_frame": 486,
+   "index": 3,
+   "kind": "intent",
+   "name": "stop",
+   "outcome": {
+    "end": {
+     "energy": 99,
+     "frame_offset": 494,
+     "game_state": 8,
+     "missiles": 0,
+     "room": 40721,
+     "x": 55,
+     "y": 139
+    },
+    "end_pos": [
+     55,
+     139
+    ],
+    "frames_advanced": 8,
+    "start_pos": [
+     55,
+     139
+    ],
+    "status": "ok"
+   }
+  }
+ ],
+ "session_id": "volt-t5",
+ "settle_frames": 30,
+ "start": {
+  "energy": 99,
+  "frame_offset": 0,
+  "game_state": 8,
+  "missiles": 0,
+  "room": 40721,
+  "x": 43,
+  "y": 139
+ },
+ "state": {
+  "path": "states/volt_past_9e9f.state",
+  "sha256": "c77d25768630ac75a8fdbcc6c987751fbb6c04c4ed2e261b3734c4c99e858c17"
+ },
+ "version": 1
+}
