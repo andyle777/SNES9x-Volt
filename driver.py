@@ -215,6 +215,12 @@ class LibretroCore:
         self.frame_width = 0
         self.frame_height = 0
         self.frame_count = 0
+        # World epoch for the SuperFX Lite Layer (spec section 3):
+        # starts at 1 and increments on every successful load_state.
+        # A state load changes the game without rewinding
+        # frame_count; the epoch bump is how temporal consumers
+        # (fx.SuperFXLite) learn their histories are invalid.
+        self.world_epoch = 1
         self._frame_stale = False  # True from load_state() to next render
         self._closed = False
         self.current_buttons = set()
@@ -524,6 +530,7 @@ class LibretroCore:
         buf = ctypes.create_string_buffer(data, len(data))
         if not self.lib.retro_unserialize(buf, len(data)):
             raise RuntimeError("retro_unserialize failed")
+        self.world_epoch += 1   # see __init__: a new world begins
         # The captured framebuffer still shows the pre-load game; it
         # must not be read as evidence about the restored state until
         # a new frame renders (frame_rgb raises StaleFrameError).
