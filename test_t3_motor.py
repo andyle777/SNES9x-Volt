@@ -33,6 +33,13 @@ Two layers:
         y~195 measured live).
       - land_at(110) after a running spin jump east from the
         ledge: "ok", settled on the platform within tolerance.
+      - jump_arc A-hold (Addendum 27): in the 9E9F main hall
+        (verified open air, reached via the top chamber's west
+        door), jump_arc's rise must match a raw full-hold jump
+        from the same state within 3 px (111 px measured), with
+        rise_cut "natural" and a_hold_frames >= 31 -- the check
+        that would have caught the profile-cut defect P03 priced
+        (a ~frame-20 release leaves a 71 px rise).
 
 Run: python3 test_t3_motor.py   (exit 0 = all pass)
 """
@@ -51,6 +58,7 @@ ROM = os.path.join(BASE, "roms",
                    "Super Metroid (Japan, USA) (En,Ja).sfc")
 PLATFORM = os.path.join(BASE, "states",
                         "volt_9f11_onplatform_clean.state")
+PAST = os.path.join(BASE, "states", "volt_past_9e9f.state")
 LEDGE = os.path.join(BASE, "states",
                      "volt_9f11_ledge_clean.state")
 results = []
@@ -246,12 +254,17 @@ def stub_tests():
           r["status"] == "failed_budget",
           "status=%s frames=%d" % (r["status"], r["frames_advanced"]))
 
-    # sim jump_arc -> ok with a real rise
+    # sim jump_arc -> ok with a real rise; the receipt states
+    # the A-hold used (Addendum 27 fields, stub fallback path)
     h, core, _ = sim_hands()
     r = h.jump_arc()
     check("stub: jump_arc ok",
-          r["status"] == "ok" and r["apex_rise"] >= 20,
-          "status=%s apex_rise=%s" % (r["status"], r.get("apex_rise")))
+          r["status"] == "ok" and r["apex_rise"] >= 20
+          and r.get("rise_cut") == "natural"
+          and isinstance(r.get("a_hold_frames"), int),
+          "status=%s apex_rise=%s rise_cut=%s a_hold=%s"
+          % (r["status"], r.get("apex_rise"), r.get("rise_cut"),
+             r.get("a_hold_frames")))
 
     # sim spin_jump -> ok, spin verified from the pose byte
     h, core, _ = sim_hands()
@@ -330,9 +343,11 @@ def live_tests():
     h = load(PLATFORM)
     r = h.jump_arc()
     check("live: jump_arc bonks the slab",
-          r["status"] == "failed_blocked" and r["apex_rise"] <= 12,
-          "status=%s apex_y=%s apex_rise=%s"
-          % (r["status"], r.get("apex_y"), r.get("apex_rise")))
+          r["status"] == "failed_blocked" and r["apex_rise"] <= 12
+          and r.get("rise_cut") == "bonk",
+          "status=%s apex_y=%s apex_rise=%s rise_cut=%s a_hold=%s"
+          % (r["status"], r.get("apex_y"), r.get("apex_rise"),
+             r.get("rise_cut"), r.get("a_hold_frames")))
 
     h = load(PLATFORM)
     h.batch(["A"], 200)  # jump, bonk, land -- A still held at the end
@@ -367,6 +382,51 @@ def live_tests():
           r["status"] == "ok" and abs(r["end_pos"][0] - 110) <= 5
           and r["end_pos"][1] == 235,
           "status=%s end=%s" % (r["status"], r["end_pos"]))
+
+    # jump_arc A-hold regression (Addendum 27): in the 9E9F main
+    # hall -- verified open air (the P01-P06 battery's lab, tile-
+    # scanned columns with the full 111 px rise unobstructed) --
+    # jump_arc's rise must equal a raw full-hold jump's rise from
+    # the same state. A profile cut (the defect P03 priced: the
+    # jump cut is total, a ~frame-20 release leaves 71 px) fails
+    # this by ~10 px even in a bonk-capped room and by ~40 here.
+    def goto_hall(h):
+        r = h.cross_door("LEFT")
+        if r["status"] != "ok":
+            return False
+        for _ in range(60):
+            if h._pos()[1] >= 695:
+                break
+            h.batch(["LEFT"], 10)
+        core.hold([], 10)
+        r = h.walk_to_x(1896)
+        x, y = h._pos()
+        return y == 699 and abs(x - 1896) <= 8
+
+    h = load(PAST)
+    nav_ok = goto_hall(h)
+    raw_rise = None
+    if nav_ok:
+        core.hold([], 4)
+        y0 = h._pos()[1]
+        min_y = y0
+        for _ in range(130):
+            core.hold(["A"], 1)
+            min_y = min(min_y, h._pos()[1])
+        core.hold([], 10)
+        raw_rise = y0 - min_y
+    h = load(PAST)
+    nav_ok = nav_ok and goto_hall(h)
+    r = h.jump_arc() if nav_ok else {"status": "nav_failed"}
+    check("live: jump_arc rise == raw full-hold (open air)",
+          nav_ok and raw_rise is not None
+          and r["status"] == "ok"
+          and abs(r["apex_rise"] - raw_rise) <= 3
+          and r.get("rise_cut") == "natural"
+          and r.get("a_hold_frames", 0) >= 31,
+          "raw_rise=%s status=%s apex_rise=%s rise_cut=%s "
+          "a_hold=%s" % (raw_rise, r["status"], r.get("apex_rise"),
+                         r.get("rise_cut"), r.get("a_hold_frames")))
 
     core.close()
 

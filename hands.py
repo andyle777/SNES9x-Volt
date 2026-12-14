@@ -551,11 +551,77 @@ class Hands:
                 stall = 0
         return None
 
+    # Native Y speed (Leia's telemetry table; the vertical pair
+    # decodes exactly as documented in this build -- P01-P06
+    # battery, Addendum 26: fraction /65536, gravity step 7168
+    # subpixels = 0.109375 px/frame). Direction byte measured
+    # live (Addendum 27 probes): 1 while rising, 2 while falling.
+    A_VY_FRAC = 0x0B2C     # vertical speed, fraction word
+    A_VY_INT = 0x0B2E      # vertical speed, integer word
+    A_VY_DIR = 0x0B36      # vertical direction: 1 up, 2 down
+
+    # P03 (Addendum 26): the jump cut is total -- releasing A
+    # zeroes upward velocity on the release frame -- and even a
+    # release at frame 30 after the press leaves the rise at
+    # 95.16 px of the full 111.09. A jump intent therefore holds
+    # A at least this many frames after liftoff, and in general
+    # until the native speed says the rise is complete.
+    JUMP_MIN_HOLD_FRAMES = 31
+
+    def _vy_up(self):
+        """Signed upward speed in px/frame from the native
+        Y-speed registers (positive while rising, negative while
+        falling, 0 at the apex), or None when it cannot be read:
+        the live Vision exposes u16()/u8(); a stub Vision carries
+        neither, and callers fall back to the position trace."""
+        if self.vision is None:
+            return None
+        u16 = getattr(self.vision, "u16", None)
+        u8 = getattr(self.vision, "u8", None)
+        if not callable(u16) or not callable(u8):
+            return None
+        try:
+            mag = u16(self.A_VY_INT) + \
+                u16(self.A_VY_FRAC) / 65536.0
+            direction = u8(self.A_VY_DIR)
+        except Exception:
+            return None
+        # The pair is a magnitude with the direction byte as its
+        # sign -- except on the one frame where the speed crosses
+        # zero at a natural apex: there the pair wraps (integer
+        # word 0xFFFF, a small negative upward speed in signed
+        # 16.16 terms) while the direction byte still reads "up"
+        # (measured live, Addendum 27: +0.0625 one frame, the
+        # wrapped pair the next, direction flips a frame later).
+        # Decode the wrap as the small signed value it is.
+        signed = mag if mag < 32768.0 else mag - 65536.0
+        if direction == 1:
+            return signed
+        if direction == 2:
+            return -signed if signed >= 0 else None
+        return 0.0 if mag == 0 else None
+
     def jump_arc(self, direction=None, target_x=None, max_frames=360,
                  tolerance=6, min_rise=20, settle_frames=6):
-        """One controlled jump: A (jump) held to the apex, then
-        released; optionally steered toward target_x in the air and
-        corrected by a ground creep after touchdown.
+        """One controlled jump: A (jump) held through the whole
+        rise, then released; optionally steered toward target_x
+        in the air and corrected by a ground creep after
+        touchdown.
+
+        A-hold contract (P03, Addendum 26; patch Addendum 27):
+        the jump cut is total -- releasing A zeroes upward
+        velocity on the release frame -- so A is NEVER released
+        on an arc profile. It stays held for at least
+        JUMP_MIN_HOLD_FRAMES frames after liftoff and until the
+        native Y speed says the rise is complete (vy >= 0). The
+        receipt states the hold actually used: "a_hold_frames"
+        (frames A was held after liftoff) and "rise_cut" --
+        "natural" (rise completed with A held), "bonk" (a ceiling
+        zeroed the speed mid-rise, A still held), "budget" (the
+        frame cap forced the release), "blocked" (she never left
+        the ground). No parameter requests a lowered arc, so a
+        caller-requested cut cannot occur; if one is ever added
+        it must report here as "caller".
 
         "ok": she left the ground, rose at least min_rise px, and
         landed back within 8 px of her starting level (and, with a
@@ -600,27 +666,64 @@ class Hands:
                 btns.append("A")
             return btns
 
-        # rise: hold jump + steering until the apex (y increasing
-        # for 2 consecutive frames after a real rise), capped at a
-        # 90-frame hold -- past that a held A buys nothing.
+        # rise: hold jump + steering until the rise is COMPLETE,
+        # judged from the native Y speed, never from a profile
+        # release. The cut is total (P03), so the loop exits only
+        # when (a) the speed says the rise is over (vy >= 0) and
+        # A has been held at least JUMP_MIN_HOLD_FRAMES frames
+        # after liftoff -- "natural"; (b) the speed zeroes from a
+        # large upward value in one frame, which gravity
+        # (0.109375 px/frame) cannot do -- a ceiling ended the
+        # rise with A still held: "bonk"; or (c) the 90-frame cap
+        # or the budget forces the release: "budget". On a stub
+        # Vision (no native speed read) the completion test falls
+        # back to the integer-Y apex (two consecutive frames of y
+        # increasing after a real rise); the minimum hold is a
+        # live-physics rule and the stub's cartoon jump (apex
+        # ~12 frames, cut caps speed instead of zeroing it) has
+        # no register to enforce it against.
         min_y = start_y
         prev_y = start_y
         rise_stall = 0
+        liftoff_at = None      # frame count at the first rise
+        hold_after = 0         # frames A held since liftoff
+        prev_vy_up = None
+        rise_cut = "budget"
         while not spent():
             self._step(steer(True), 1)
             y = self._pos()[1]
             min_y = min(min_y, y)
-            if y > prev_y and min_y < start_y - 2:
-                rise_stall += 1
-                if rise_stall >= 2:
+            if liftoff_at is None and y < start_y:
+                liftoff_at = self.core.frame_count
+            if liftoff_at is not None:
+                hold_after = self.core.frame_count - liftoff_at + 1
+            vy_up = self._vy_up()
+            if vy_up is not None:
+                if prev_vy_up is not None and prev_vy_up > 0.5 \
+                        and vy_up <= 0:
+                    rise_cut = "bonk"
                     break
+                if hold_after >= self.JUMP_MIN_HOLD_FRAMES \
+                        and vy_up <= 0:
+                    rise_cut = "natural"
+                    break
+                prev_vy_up = vy_up
             else:
-                rise_stall = 0
+                if y > prev_y and min_y < start_y - 2:
+                    rise_stall += 1
+                    if rise_stall >= 2:
+                        rise_cut = "natural"
+                        break
+                else:
+                    rise_stall = 0
             prev_y = y
             if self.core.frame_count - start_frame >= 90:
                 break
         extra["apex_y"] = min_y
         extra["apex_rise"] = start_y - min_y
+        extra["a_hold_frames"] = hold_after
+        extra["rise_cut"] = rise_cut if min_y < start_y - 2 \
+            else "blocked"
         if min_y >= start_y - 2:
             self._step([], settle_frames)
             return self._intent_receipt("jump_arc", "failed_blocked",
