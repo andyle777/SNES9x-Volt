@@ -14,9 +14,12 @@ Two layers:
       (Andy's checkpoint states/volt_9f11_onplatform_clean.state,
       loaded read-only -- the file is never written). walk_to_x in
       both directions must land on target and settled at the same y;
-      walking at the platform's west edge must report "failed_fell",
-      not a false ok; brake() after a driven run-up must end in a
-      measured standstill; stop() likewise.
+      walking west down the 32 px slope to the ledge must report
+      "ok" (0.5 audit correction -- it asserted "failed_fell" while
+      the fixed-level rule was defective; a genuine fall is covered
+      at the contract layer by the stub fall check); brake() after
+      a driven run-up must end in a measured standstill; stop()
+      likewise.
 
 Run: python3 test_t2_motor.py   (exit 0 = all pass)
 """
@@ -58,15 +61,20 @@ class StubCore:
 
 class StubVision:
     """move_per_frame: px Samus gains per frame toward held direction
-    (0 = walled). Set via the stub core's last hold call."""
+    (0 = walled). Set via the stub core's last hold call.
+    slope_per_frame: px y gains per DRIVEN frame -- a grounded slope:
+    y moves only while she walks, and holds when she is released."""
 
-    def __init__(self, core, x=100, move_per_frame=0):
+    def __init__(self, core, x=100, move_per_frame=0, y=200,
+                 slope_per_frame=0):
         self.core = core
         self.x = x
+        self.y = y
         self.move_per_frame = move_per_frame
+        self.slope_per_frame = slope_per_frame
 
     def report(self):
-        return {"samus_x": self.x, "samus_y": 200}
+        return {"samus_x": self.x, "samus_y": self.y}
 
 
 class DrivingStubCore(StubCore):
@@ -80,9 +88,28 @@ class DrivingStubCore(StubCore):
         for _ in range(frames):
             if "RIGHT" in buttons:
                 self.vision.x += self.vision.move_per_frame
+                self.vision.y += self.vision.slope_per_frame
             elif "LEFT" in buttons:
                 self.vision.x -= self.vision.move_per_frame
+                self.vision.y += self.vision.slope_per_frame
             self.frame_count += 1
+
+
+class FallingStubCore(DrivingStubCore):
+    """The floor drops away mid-walk: y gains fall_per_frame on
+    EVERY frame, driven or released, at a real fall's terminal
+    rate (6 px/frame -- measured live, 0.5 audit: a genuine
+    fall accelerates through +5 px/frame to a +5..+6 terminal,
+    while terrain meters a driven descent to <= 4 px/frame;
+    that rate difference is what walk_to_x's fell watch reads)."""
+
+    def __init__(self, vision, fall_per_frame=6):
+        super().__init__(vision)
+        self.fall_per_frame = fall_per_frame
+
+    def hold(self, buttons, frames):
+        super().hold(buttons, frames)
+        self.vision.y += self.fall_per_frame * frames
 
 
 def stub_tests():
@@ -139,6 +166,29 @@ def stub_tests():
     r = h4.stop()
     check("stub: stop at rest is ok", r["status"] == "ok",
           "status=%s frames=%d" % (r["status"], r["frames_advanced"]))
+
+    # grounded slope descent: the level ratchets with her -- a long
+    # slope is a walk, not a fall (0.5 audit; the live counterpart
+    # is the 9F11 west slope check in the live layer below)
+    vis5 = StubVision(None, x=100, move_per_frame=1, slope_per_frame=1)
+    core5 = DrivingStubCore(vis5)
+    vis5.core = core5
+    h5 = Hands(core5, vision=vis5)
+    r = h5.walk_to_x(140)
+    check("stub: slope descent is ok",
+          r["status"] == "ok" and r["end_pos"][1] >= 232,
+          "status=%s end=%s" % (r["status"], r["end_pos"]))
+
+    # a real fall mid-walk: y accelerates to free-fall speed ->
+    # the fell watch convicts -> failed_fell
+    vis6 = StubVision(None, x=100, move_per_frame=1)
+    core6 = FallingStubCore(vis6, fall_per_frame=6)
+    vis6.core = core6
+    h6 = Hands(core6, vision=vis6)
+    r = h6.walk_to_x(140)
+    check("stub: mid-walk fall is failed_fell",
+          r["status"] == "failed_fell",
+          "status=%s end=%s" % (r["status"], r["end_pos"]))
 
 
 # ---------------------------------------------------------------------------
@@ -202,10 +252,24 @@ def live_tests():
               "status=%s x %d -> %d over 12 idle frames"
               % (r["status"], xa, xb))
 
-        # walking at the platform's west edge must fall, honestly
+        # The platform's west "edge" is a 32 px slope down to the
+        # west ledge (y 235 -> 267, continuous ground, traced frame
+        # by frame in the 0.5 audit): walking it is a walk, not a
+        # fall. This check asserted failed_fell until the audit --
+        # that expectation encoded walk_to_x's fixed-level defect
+        # (the rule fired mid-slope at (78, 244)) and is corrected
+        # here on the Addendum 18 precedent (expectations follow
+        # the corrected model, with the reason recorded). No
+        # genuine walk-off edge exists within walking reach of
+        # this checkpoint (west ends at the shaft wall, east is a
+        # longer slope), so the live layer cannot produce a real
+        # fall; failed_fell is covered at the contract layer by
+        # the stub fall check above.
         r = hands.walk_to_x(40)
-        check("live: edge walk reports failed_fell",
-              r["status"] == "failed_fell",
+        check("live: slope descent west is ok",
+              r["status"] == "ok"
+              and abs(r["end_pos"][0] - 40) <= 4
+              and abs(r["end_pos"][1] - 267) <= 4,
               "status=%s end=%s" % (r["status"], r["end_pos"]))
     finally:
         core.close()

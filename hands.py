@@ -48,9 +48,11 @@ intent receipt: {"kind": "intent", "intent", "session_id", "status",
 "end_pos", ...} appended to the same session receipt log. Statuses:
 "ok" (success conditions measured, not assumed), "failed_blocked"
 (position stopped changing while driven, before the goal),
-"failed_fell" (walk_to_x only: Samus left her starting ground level
-by more than 8 px -- she went off an edge, so the x match is not a
-walk success), "failed_budget" (frame budget exhausted) and
+"failed_fell" (walk_to_x only: Samus left the ground and dropped
+more than 8 px below the last level she stood on -- she went off
+an edge, so the x match is not a walk success; the level ratchets
+while she is grounded, so slopes are walks, not falls -- 0.5 audit),
+"failed_budget" (frame budget exhausted) and
 "rejected_invalid" (bad arguments, or no Vision attached -- intents
 measure position, so without a Vision there is nothing to close the
 loop with). Budgets are hard-capped at INTENT_MAX_FRAMES.
@@ -143,6 +145,8 @@ class Hands:
             else uuid.uuid4().hex
         self.last_seq = 0        # seq of the last EXECUTED command
         self.receipts = []       # every receipt, in order (session log)
+        self._held = []          # buttons of the last executed command
+                                 # (what the pad is still holding now)
 
     # -- internals ---------------------------------------------------------
 
@@ -199,6 +203,7 @@ class Hands:
         frames = min(frames, MAX_FRAMES)
         self.core.hold(list(buttons), frames)
         self.last_seq = seq
+        self._held = list(buttons)
         return self._receipt(seq, "ok", frames, start)
 
     def batch(self, buttons, frames, expected_start_frame=None):
@@ -247,6 +252,18 @@ class Hands:
         return self.batch(buttons, frames,
                           expected_start_frame=self.core.frame_count)
 
+    def _fresh_press(self, button):
+        """If `button` is still held from before the call, release
+        everything for 2 frames so its next press is a real edge.
+        Jump is edge-triggered: a caller that left A held (a batch
+        ending mid-press) otherwise makes a jump intent hold a
+        button whose press was already consumed -- reproduced in
+        the 0.5 audit (concern 2) as a rise-0 failed_blocked, with
+        the full 111 px rise restored by a 2-frame release. Costs
+        nothing when the button is already up."""
+        if button in self._held:
+            self._step([], 2)
+
     def _settled(self, settle_frames, tol=1):
         """Release all buttons for `settle_frames` frames; return
         (settled, x) where settled means x moved at most `tol` px
@@ -261,11 +278,33 @@ class Hands:
         """Walk (never run) to target_x on the current ground level.
 
         Success ("ok"): |x - target_x| <= tolerance AND settled
-        (released, x stable within 1 px over settle_frames) AND still
-        on the starting ground level (|y - start_y| <= 8).
-        "failed_fell": y left the starting level by > 8 px before
-        arrival -- she went off an edge; an x match down a drop is
-        not a walk. "failed_blocked": x unchanged for stall_after
+        (released, x stable within 1 px over settle_frames) AND on
+        the ground level she is walking (within 8 px of it).
+        "failed_fell": she free-fell -- dropped off an edge at
+        free-fall speed; an x match down a drop is not a walk.
+        The reference level RATCHETS to any level she stands
+        still on (3 consecutive reads with no vertical movement),
+        so slopes and staircases are walks, not falls: terrain
+        meters a driven descent to <= 4 px/frame in every trace
+        taken (measured live, 0.5 audit: the 9F11 platform is a
+        hilltop -- 32 px of slope west to the ledge, 80+ px east;
+        the pre-audit fixed-level rule fired failed_fell
+        mid-slope at (78, 244) on a plain walk west). A descent
+        past the 8 px band is watched, not judged: it convicts
+        only when the descent rate reaches free-fall speed
+        (>= 5 px/frame -- a real fall accelerates through +5 at
+        ~64 px of drop to a +5..+6 terminal; terrain never
+        exceeds +4). Stated blind spot, measured not hidden: a
+        fall short enough to land before reaching +5 px/frame
+        (roughly < 60 px) is read as terrain and ratcheted --
+        position and pose traces cannot separate a short fall
+        from a steep staircase in this game (the falling pose
+        0x29/0x2A covers both, and she slides on steep slopes
+        when released, so no release or reverse probe can tell
+        them apart either; all three probes were measured in
+        the audit). The receipt's end_pos always reports the
+        true level she ended on.
+        "failed_blocked": x unchanged for stall_after
         frames while driven. "failed_budget": max_frames spent."""
         start_frame = self.core.frame_count
         start_pos = self._pos()
@@ -283,18 +322,39 @@ class Hands:
                                         start_frame, start_pos, extra)
         budget = min(max_frames, INTENT_MAX_FRAMES)
         start_y = start_pos[1]
+        level_y = start_y
         stall = 0
         arrival = False
         last_x, last_frame = start_pos[0], start_frame
+        prev_y = start_y
+        still = 0
         while self.core.frame_count - start_frame < budget:
             x, y = self._pos()
             now = self.core.frame_count
             dt = now - last_frame
             v = (x - last_x) / dt if dt > 0 else 0.0
             last_x, last_frame = x, now
-            if abs(y - start_y) > 8:
+            dy = y - prev_y
+            prev_y = y
+            if abs(y - level_y) > 8 and dt > 0 and \
+                    abs(dy) >= 5 * dt:
+                # Past the band AND moving at free-fall speed:
+                # terrain meters a driven descent to <= 4
+                # px/frame in every trace the audit took; >= 5
+                # px/frame is gravity, not ground (docstring).
                 return self._intent_receipt("walk_to_x", "failed_fell",
                                             start_frame, start_pos, extra)
+            if dy == 0:
+                # Vertically still: the level she is standing on
+                # is the level. The ratchet that makes slopes
+                # walks -- 3 consecutive still reads, so one
+                # quantised frame mid-descent cannot ratchet her
+                # onto air.
+                still += 1
+                if still >= 3:
+                    level_y = y
+            else:
+                still = 0
             dx = x - target_x
             if not arrival and abs(dx) <= max(tolerance + 2, abs(v) * 6):
                 arrival = True
@@ -313,15 +373,17 @@ class Hands:
                     settled, x2 = self._settled(settle_frames)
                     dx2 = x2 - target_x
                     if settled and abs(dx2) <= tolerance + 2 and \
-                            abs(self._pos()[1] - start_y) <= 8:
+                            abs(self._pos()[1] - level_y) <= 8:
                         return self._intent_receipt(
                             "walk_to_x", "ok", start_frame, start_pos,
                             extra)
                     if settled:
                         self._step(["RIGHT" if dx2 < 0 else "LEFT"], 1)
                         stall = 0
-                        last_x, last_frame = self._pos()[0], \
+                        p2 = self._pos()
+                        last_x, last_frame = p2[0], \
                             self.core.frame_count
+                        prev_y = p2[1]
                     continue
                 self._step(["RIGHT" if dx < 0 else "LEFT"], 1)
                 if self._pos()[0] == x:
@@ -500,6 +562,7 @@ class Hands:
                                         start_frame, start_pos, extra)
         budget = min(max_frames, INTENT_MAX_FRAMES)
         start_y = start_pos[1]
+        self._fresh_press("A")
 
         def spent():
             return self.core.frame_count - start_frame >= budget
@@ -611,6 +674,9 @@ class Hands:
         budget = min(max_frames, INTENT_MAX_FRAMES)
         start_y = start_pos[1]
         spin_pose = self.SPIN_POSE[direction]
+        # with runup_frames > 0 the run-up itself guarantees the
+        # edge; at 0 only this guard does (0.5 audit, concern 2)
+        self._fresh_press("A")
 
         def spent():
             return self.core.frame_count - start_frame >= budget
@@ -705,6 +771,14 @@ class Hands:
         76 px rise off the 9F11 shaft wall. There is no separate
         stance pose: Addendum 11's 0x51 "stance" is a normal jump's
         falling pose (see the module docstring correction).
+
+        Engage envelope: the caller starts her on the wall's own
+        level with run-up room toward it. Started past the wall's
+        base on a raised structure (the 9E9F channel, 0.5 audit
+        concern 3), the engage runs off the structure and the
+        honest verdict is failed_fell with 0 kicks -- the wall
+        was never engaged; that is a start-geometry property,
+        not a kick defect.
 
         Phases: engage (run-up to full walk speed, |dx| >= 3
         px/frame, jump from a grounded read, A held to the apex),
@@ -896,6 +970,11 @@ class Hands:
                     kicks += 1
                     extra["kicks"] = kicks
                     kick_x, kick_y = x, y
+                    # recorded at fire time, not only on the ok
+                    # path: a receipt that counts a kick owes the
+                    # caller where it happened even when the kick
+                    # fails (0.5 audit, concern 3 variant B)
+                    extra["kick_y"] = kick_y
                     min_y = y
                     rise_stall = 0
                     kick_blown = False
@@ -925,6 +1004,7 @@ class Hands:
                     phase, phase_frames = "rise", 0
                     rise_apex = False
                 elif phase_frames > 12:
+                    extra["apex_y"] = min_y
                     if kicks >= max_kicks:
                         return self._intent_receipt(
                             "wall_jump", "failed_blocked", start_frame,
@@ -967,6 +1047,7 @@ class Hands:
                             "wall_jump", "ok", start_frame,
                             start_pos, extra)
                     # a weak kick. Re-engage if kicks remain.
+                    extra["apex_y"] = min_y
                     if kicks >= max_kicks:
                         return self._intent_receipt(
                             "wall_jump", "failed_blocked",

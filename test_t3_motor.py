@@ -335,6 +335,14 @@ def live_tests():
           % (r["status"], r.get("apex_y"), r.get("apex_rise")))
 
     h = load(PLATFORM)
+    h.batch(["A"], 200)  # jump, bonk, land -- A still held at the end
+    r = h.jump_arc()
+    check("live: jump_arc with A pre-held still jumps",
+          r["status"] == "failed_blocked" and r["apex_rise"] >= 4,
+          "status=%s apex_rise=%s (rise 0 = the stale-press defect, "
+          "0.5 audit concern 2)" % (r["status"], r.get("apex_rise")))
+
+    h = load(PLATFORM)
     r = h.spin_jump("LEFT")
     check("live: spin_jump off platform ok",
           r["status"] == "ok" and r["spin_verified"] is True
