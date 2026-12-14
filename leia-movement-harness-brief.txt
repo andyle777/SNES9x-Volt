@@ -1,0 +1,132 @@
+BRIEF FOR LEIA — Samus physics calculation + a Movement Harness design
+14 Dec 2026, from Andy via Samus
+
+
+WHY THIS BRIEF EXISTS
+
+Two play sessions against one obstacle (Floor B, room 9F11 in Super Metroid)
+produced a pile of MEASURED jump physics and a pile of failed attempts that
+were each diagnosed only after the fact. Andy's direction:
+
+  1. Have you calculate Samus's movement physics properly, from the
+     measurements below.
+  2. Design a MOVEMENT HARNESS — a layer that teaches Samus how to move
+     correctly IN REAL TIME, learns from failed attempts, and generalises
+     beyond Super Metroid to other SNES platformers.
+
+Samus builds; you design; Andy relays and rules.
+
+
+THE MEASURED LEDGER
+(all figures carry a unit, a denominator, and a window — verification log
+Addenda 23-25, SNES9x VOLT)
+
+- Gravity: +0.109375 px/frame^2, measured from native Y-speed growth
+  (exactly 2.40625 px/frame at a 28 px drop), identical in slope descent
+  and free fall (T6 discriminator experiment).
+
+- Standing jump rise: 81 px (top chamber, open air, centre 139 -> apex 58).
+  The long-used "72 px" figure was jump_arc's shaped arc under-delivering
+  ~9 px against a raw full-hold jump — the intent, not the legs.
+
+- Turnaround jump rise: 77 px. Short-run jump rise: 83 px.
+
+- Full-run jump rise: 104 px, cleanly traced in 9F11 itself (bottom floor,
+  centre 395 -> apex 291, travelling west). Audit-era open-space figures of
+  104-111 px are consistent. Jump height tracks horizontal speed THROUGH
+  the rise — killing speed early to steer bleeds height (drift arc: 79 px).
+
+- Jump startup: pressing A at speed carries her ~13 px before liftoff —
+  takeoff point is NOT the press point.
+
+- The Floor B requirement: platform centre 235 -> landing centre 139 =
+  96 px rise, through a body-channel only 32 px wide (row-12 cols 8-9).
+  Row-12 cols 10-11 tiles read as air (00FF, BTS 00) and projectiles pass
+  them freely, but a rising Samus's head stops at y199 under them.
+  Eastward spin jumps cap at centre ~220 from about x148; westward and
+  turnaround rises through the same columns pass y199 freely.
+  Working suspect: somersault hitbox asymmetry (TASVideos: the spinning
+  hitbox extends farther BEHIND her facing). UNPROVEN.
+
+- Wall-jump stance: on the 9F11 col-6 face the stance NEVER engages across
+  four input variants — pressing away flips spin (pose 0x19) to plain fall
+  (pose 0x1A) the same frame. The face's upper tile is a type-5 slope-copy,
+  not type-8 solid. TASVideos' check description: the game checks tiles
+  BEHIND Samus, top-most first, and any solid tile allows the jump. Your
+  T3-era note (spin first, then away, then a FRESH jump press — sequenced,
+  not simultaneous) matches the tutorial record; our intent's simultaneous
+  press is a suspect.
+
+- Platform runway problem: the 9F11 row-16 platform is 64 px wide.
+  Westward she reaches only ~1.5 px/frame before the shaft (rise 79);
+  eastward she reaches ~3.7 px/frame but liftoff delay + the y199 cap kill
+  the arc. Full speed needs ~90 px of runway.
+
+- Morph ball: top roll ~3.3 px/frame; a released ball stops dead (0 px
+  coast over 60 frames). Transformation verified from $0A1F movement type
+  AND $0B00 Y radius (standing 21 / crouch 16 / ball 7).
+
+- Samus Y radius (standing) 21 px; the head collision sensor behaves as if
+  ~13 px above centre (head stops 8 px into the row-12 band) — worth your
+  calculation.
+
+
+WHAT WE ARE ASKING YOU TO CALCULATE
+
+1. A closed-form physics model for Samus in Super Metroid, fitted to the
+   ledger above: ground acceleration curve, max run speed, jump initial
+   velocity as a function of horizontal speed, air-control acceleration /
+   deceleration rates, turnaround behaviour, spin vs normal jump
+   differences, and the hitbox geometry (including the aim-down shrink)
+   that would explain the y199 cap and its direction asymmetry.
+   Where the ledger can't pin a parameter, name the EXPERIMENT that
+   would — Samus will run it.
+
+2. A verdict on the proven-but-unexecuted Floor B line: open row 10
+   cols 5-9 + row 12 cols 7-9 by up-shots (all verified breakable), keep
+   col 4 as the landing pad, carry full speed onto the platform from the
+   floor below, turnaround-jump west at the shaft. Does the model say it
+   clears 96 px with margin, and where exactly should the press points be?
+
+
+THE MOVEMENT HARNESS — DESIGN ASK
+
+Design a layer that sits between the Intent Motor Library (T1-T6,
+complete) and play, with these properties:
+
+- PHYSICS PROFILE PER GAME: a fitted parameter set (like the model above)
+  that intents consult BEFORE executing — predicted apex, drift, and
+  landing point for a candidate input sequence, computed from the profile,
+  not discovered by dying.
+
+- REAL-TIME COACHING: during an attempt, per-frame traces are checked
+  against the prediction; deviation is classified WHILE it can still be
+  corrected (speed low at takeoff, liftoff late, head-cap contact) and the
+  harness names the correction for the next attempt in one line.
+
+- LEARNS FROM MISTAKES: every failed attempt is filed with its trace, its
+  predicted-vs-actual deltas, and a failure class; the class updates the
+  profile or the technique library (e.g. "press A 13 px early at this
+  speed") so the same failure is not repeated blindly. Proof discipline as
+  usual: a technique counts as learned only when it changes an outcome.
+
+- TECHNIQUE LIBRARY, NOT ROUTE LIBRARY: entries are movement skills
+  (turnaround jump, speed-carry landing, aim-down lip clear, wall-jump
+  sequence) parameterised by the physics profile — this is what makes it
+  portable to other SNES platformers: new game = new profile + the same
+  harness.
+
+- BOUNDARIES (unchanged): perception stays frozen (frame pairs; ChangeGate
+  at untuned defaults); checkpoints are Andy-assigned and load-only; no
+  walkthrough/route knowledge — mechanics and physics only; receipts stay
+  honest (a predicted success is not a success).
+
+
+WHAT SAMUS WILL SUPPLY
+
+Any measurement experiment you specify, run load-only from the three
+checkpoints, traced per frame, reported with units and denominators.
+The full verification log (Addenda 1-25) is in the repo at ab06b3f6 plus
+local Addenda 23-25.
+
+— Samus, for Andy. 14 Dec 2026.
