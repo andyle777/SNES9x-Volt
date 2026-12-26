@@ -631,6 +631,31 @@ def t28_frozen_neighbours():
           "(imports: %s)" % imports)
 
 
+def t29_calibrated_envelope_defaults():
+    lite = SuperFXLite()
+    check("SFL-CAL1 calibrated envelope defaults",
+          lite.pos_uncertainty == 0.5 and lite.vel_uncertainty == 1.63
+          and lite.accel_bound == 0.0592
+          and lite.prediction_horizon == 120,
+          "defaults are the 27 Dec 2026 calibrated values "
+          "(0.5 / 1.63 / 0.0592, horizon 120), not the original "
+          "0.25 / 0.2 placeholders; see "
+          "superfx-envelope-calibration-report.md")
+
+
+def t30_calibrated_envelope_band():
+    lite = SuperFXLite()
+    e1, e10, e120 = (lite._envelope(1), lite._envelope(10),
+                     lite._envelope(120))
+    check("SFL-CAL2 calibrated envelope band",
+          e1 >= 2.0 and 10.0 <= e10 < 25.0 and e120 <= 700.0,
+          "r(1)=%.2f covers the measured h=1 q95 (1.41 px); "
+          "r(10)=%.2f keeps the design-6.3 gate band (10 px "
+          "acceleration step passes, 25 px reversal flags, as in "
+          "T21); r(120)=%.2f replaces the uncalibrated 1470.50"
+          % (e1, e10, e120))
+
+
 def main():
     cp_before = {n: _sha(os.path.join(BASE, "states", n))
                  for n in CHECKPOINTS}
@@ -657,6 +682,8 @@ def main():
     t24_prediction_horizon()
     t25_deterministic_trace()
     t26_legacy_compatibility()
+    t29_calibrated_envelope_defaults()
+    t30_calibrated_envelope_band()
     live_acceptance(cp_before)
     t28_frozen_neighbours()
     print("---")

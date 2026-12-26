@@ -784,7 +784,23 @@ class Hands:
         during the run-up is "failed_fell". The arc runs to a landing
         so the receipt's end_pos is where she actually came down,
         which may be a lower floor: the jump is the intent, the
-        landing place is reported, not hidden."""
+        landing place is reported, not hidden.
+
+        A-hold contract (P03, Addendum 26; jump_arc patch
+        Addendum 27, extended to spin_jump as its flagged
+        follow-up): the jump cut is total -- releasing A zeroes
+        upward velocity on the release frame -- so A is NEVER
+        released on an arc profile. It stays held for at least
+        JUMP_MIN_HOLD_FRAMES frames after liftoff and until the
+        native Y speed says the rise is complete (vy >= 0). The
+        receipt states the hold actually used: "a_hold_frames"
+        (frames A was held after liftoff) and "rise_cut" --
+        "natural" (rise completed with A held), "bonk" (a ceiling
+        zeroed the speed mid-rise, A still held), "budget" (the
+        frame cap forced the release), "blocked" (she never left
+        the ground). No parameter requests a lowered arc, so a
+        caller-requested cut cannot occur; if one is ever added
+        it must report here as "caller"."""
         start_frame = self.core.frame_count
         start_pos = self._pos()
         extra = {"direction": direction, "spin_verified": False}
@@ -816,12 +832,31 @@ class Hands:
                 return self._intent_receipt("spin_jump", "failed_fell",
                                             start_frame, start_pos,
                                             extra)
-        # jump: A added while the direction stays held
+        # jump: A added while the direction stays held. The rise
+        # loop is jump_arc's, verbatim in structure (Addendum 27
+        # follow-up): A is released only when the native Y speed
+        # says the rise is COMPLETE -- (a) vy >= 0 with A held at
+        # least JUMP_MIN_HOLD_FRAMES frames after liftoff:
+        # "natural"; (b) the speed zeroes from a large upward
+        # value in one frame, which gravity (0.109375 px/frame)
+        # cannot do -- a ceiling ended the rise with A still
+        # held: "bonk"; or (c) the 90-frame cap or the budget
+        # forces the release: "budget". On a stub Vision (no
+        # native speed read) the completion test falls back to
+        # the integer-Y apex (two consecutive frames of y
+        # increasing after a real rise); the minimum hold is a
+        # live-physics rule and the stub's cartoon jump (apex
+        # ~12 frames, cut caps speed instead of zeroing it) has
+        # no register to enforce it against.
         spin_seen = False
         airborne = False
         min_y = self._pos()[1]
         prev_y = min_y
         rise_stall = 0
+        liftoff_at = None      # frame count at the first rise
+        hold_after = 0         # frames A held since liftoff
+        prev_vy_up = None
+        rise_cut = "budget"
         jump_start = self.core.frame_count
         while not spent():
             self._step([direction, "A"], 1)
@@ -831,17 +866,37 @@ class Hands:
             if y < start_y - 2:
                 airborne = True
             min_y = min(min_y, y)
-            if y > prev_y and min_y < start_y - 2:
-                rise_stall += 1
-                if rise_stall >= 2:
+            if liftoff_at is None and y < start_y:
+                liftoff_at = self.core.frame_count
+            if liftoff_at is not None:
+                hold_after = self.core.frame_count - liftoff_at + 1
+            vy_up = self._vy_up()
+            if vy_up is not None:
+                if prev_vy_up is not None and prev_vy_up > 0.5 \
+                        and vy_up <= 0:
+                    rise_cut = "bonk"
                     break
+                if hold_after >= self.JUMP_MIN_HOLD_FRAMES \
+                        and vy_up <= 0:
+                    rise_cut = "natural"
+                    break
+                prev_vy_up = vy_up
             else:
-                rise_stall = 0
+                if y > prev_y and min_y < start_y - 2:
+                    rise_stall += 1
+                    if rise_stall >= 2:
+                        rise_cut = "natural"
+                        break
+                else:
+                    rise_stall = 0
             prev_y = y
             if self.core.frame_count - jump_start >= 90:
                 break
         extra["apex_y"] = min_y
         extra["apex_rise"] = start_y - min_y
+        extra["a_hold_frames"] = hold_after
+        extra["rise_cut"] = rise_cut if min_y < start_y - 2 \
+            else "blocked"
         if not airborne:
             self._step([], settle_frames)
             extra["spin_verified"] = spin_seen

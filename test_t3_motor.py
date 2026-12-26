@@ -40,6 +40,12 @@ Two layers:
         rise_cut "natural" and a_hold_frames >= 31 -- the check
         that would have caught the profile-cut defect P03 priced
         (a ~frame-20 release leaves a 71 px rise).
+      - spin_jump A-hold (Addendum 27 follow-up): the same
+        guarantee extended to spin_jump -- in the same hall its
+        rise must match a raw full-hold spin jump (14-frame
+        run-up, direction + A held) from the same state within
+        3 px (111 px measured), spin_verified, with rise_cut
+        "natural" and a_hold_frames >= 31.
 
 Run: python3 test_t3_motor.py   (exit 0 = all pass)
 """
@@ -427,6 +433,47 @@ def live_tests():
           "raw_rise=%s status=%s apex_rise=%s rise_cut=%s "
           "a_hold=%s" % (raw_rise, r["status"], r.get("apex_rise"),
                          r.get("rise_cut"), r.get("a_hold_frames")))
+
+    # spin_jump A-hold regression (Addendum 27 follow-up): the
+    # vy-gated guarantee, extended from jump_arc to spin_jump.
+    # Same hall, same lab procedure: a raw full-hold spin jump
+    # (14-frame run-up west, then LEFT + A held) measured from
+    # the hall state, then spin_jump LEFT from a fresh load of
+    # the same state must deliver the same rise within 3 px,
+    # spin-verified, with the rise completing naturally after
+    # at least the 31-frame minimum hold. Before the patch the
+    # intent delivered 111 px here by sampling luck with no
+    # hold fields in the receipt at all; a profile cut would
+    # now fail this by ~40 px, as it would jump_arc's check.
+    h = load(PAST)
+    nav_ok = goto_hall(h)
+    raw_spin_rise = None
+    if nav_ok:
+        core.hold([], 4)
+        y0 = h._pos()[1]
+        for _ in range(14):
+            core.hold(["LEFT"], 1)
+        min_y = h._pos()[1]
+        for _ in range(130):
+            core.hold(["LEFT", "A"], 1)
+            min_y = min(min_y, h._pos()[1])
+        core.hold([], 10)
+        raw_spin_rise = y0 - min_y
+    h = load(PAST)
+    nav_ok = nav_ok and goto_hall(h)
+    r = h.spin_jump("LEFT") if nav_ok else {"status": "nav_failed"}
+    check("live: spin_jump rise == raw full-hold spin (open air)",
+          nav_ok and raw_spin_rise is not None
+          and r["status"] == "ok"
+          and r.get("spin_verified") is True
+          and abs(r["apex_rise"] - raw_spin_rise) <= 3
+          and r.get("rise_cut") == "natural"
+          and r.get("a_hold_frames", 0) >= 31,
+          "raw_spin_rise=%s status=%s apex_rise=%s spin=%s "
+          "rise_cut=%s a_hold=%s"
+          % (raw_spin_rise, r["status"], r.get("apex_rise"),
+             r.get("spin_verified"), r.get("rise_cut"),
+             r.get("a_hold_frames")))
 
     core.close()
 

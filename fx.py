@@ -201,12 +201,17 @@ class SuperFXLite:
     """
 
     def __init__(self, ema_alpha=0.5, prediction_horizon=120,
-                 pos_uncertainty=0.5, vel_uncertainty=0.25,
-                 accel_bound=0.2):
+                 pos_uncertainty=0.5, vel_uncertainty=1.63,
+                 accel_bound=0.0592):
         self.ema_alpha = float(ema_alpha)
         self.prediction_horizon = int(prediction_horizon)
-        # Prediction-envelope parameters: engineering placeholders,
-        # NOT empirically calibrated (design section 8.2).
+        # Prediction-envelope parameters: empirically calibrated
+        # 27 Dec 2026 against measured motion (moving-track q95 fit,
+        # held-out coverage 0.88 -> 0.91 at half the mean radius of
+        # the original 0.25 / 0.2 placeholders). Evidence:
+        # superfx-envelope-calibration-report.md. pos_uncertainty
+        # stayed at 0.5: it is the WRAM integer-position
+        # quantization floor, and the fit held it there.
         self.pos_uncertainty = float(pos_uncertainty)
         self.vel_uncertainty = float(vel_uncertainty)
         self.accel_bound = float(accel_bound)

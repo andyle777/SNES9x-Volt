@@ -79,6 +79,15 @@ SAMUS_RGB = (255, 0, 255)  # magenta marker
 ENEMY_RGB = (255, 255, 0)  # yellow marker
 
 
+def _ensure_parent_dir(path):
+    """Create path's parent directory if it has one. A bare filename
+    has dirname '' and needs no makedirs -- calling os.makedirs('')
+    raises FileNotFoundError."""
+    d = os.path.dirname(path)
+    if d:
+        os.makedirs(d, exist_ok=True)
+
+
 class Vision:
     def __init__(self, core):
         self.core = core
@@ -204,7 +213,7 @@ class Vision:
                         y - y0 < thick or y1 - 1 - y < thick:
                     o = (y * out_w + x) * 3
                     out[o:o + 3] = bytes(SAMUS_RGB)
-        os.makedirs(os.path.dirname(path), exist_ok=True)
+        _ensure_parent_dir(path)
         return write_png(path, out_w, out_h, bytes(out))
 
     def annotated_capture_enemies(self, path, scale=3):
@@ -244,7 +253,7 @@ class Vision:
         for e in self.enemies():
             if e["on_screen"]:
                 box(e["screen_x"], e["screen_y"], 14, 14, ENEMY_RGB)
-        os.makedirs(os.path.dirname(path), exist_ok=True)
+        _ensure_parent_dir(path)
         return write_png(path, out_w, out_h, bytes(out))
 
     def tile_type(self, tx, ty, room_width_tiles):
@@ -274,7 +283,7 @@ class Vision:
                         px // 4 <= dy < px - px // 4
                     out[o:o + 3] = bytes((255, 255, 255) if core_px
                                          else SAMUS_RGB)
-        os.makedirs(os.path.dirname(path), exist_ok=True)
+        _ensure_parent_dir(path)
         return write_png(path, wt * px, ht * px, bytes(out))
 
     # -- event-triggered capture during movement ------------------------------
