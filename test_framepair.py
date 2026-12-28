@@ -11,19 +11,22 @@ Three checks, no experimentation:
 Run: python3 test_framepair.py
 """
 import hashlib
+import os
 import subprocess
 import sys
+import tempfile
 
-sys.path.insert(0, '/home/hatch/workspace/emulation')
+BASE = os.path.dirname(os.path.abspath(__file__))
+sys.path.insert(0, BASE)
 from PIL import Image
 
-BASE = '/home/hatch/workspace/emulation'
-STATE = BASE + '/states/volt_9f11_onplatform_clean.state'
+STATE = os.path.join(BASE, 'states', 'volt_9f11_onplatform_clean.state')
+TMP = tempfile.gettempdir()
 
 
 def run_pair(buttons, nframes, out):
     r = subprocess.run(
-        [sys.executable, BASE + '/framepair.py', STATE, buttons, str(nframes), out],
+        [sys.executable, os.path.join(BASE, 'framepair.py'), STATE, buttons, str(nframes), out],
         capture_output=True, text=True, timeout=120)
     assert r.returncode == 0, r.stderr[-500:]
     return Image.open(out).convert('RGB')
@@ -40,21 +43,23 @@ def half_stats(img):
 
 def main():
     ok = []
-    idle = run_pair('-', 30, '/tmp/pair_idle.png')
+    idle = run_pair('-', 30, os.path.join(TMP, 'pair_idle.png'))
     mad_idle, fsize = half_stats(idle)
     assert idle.size == (fsize[0] * 2 + 4, fsize[1]), idle.size
     ok.append(f'geometry OK: pair {idle.size}, frame {fsize}')
     assert mad_idle < 2.0, f' idle halves differ too much: {mad_idle:.3f}'
     ok.append(f'idle pair OK: mean abs diff {mad_idle:.3f} (< 2.0)')
 
-    move = run_pair('RIGHT', 14, '/tmp/pair_move.png')
+    move_path = os.path.join(TMP, 'pair_move.png')
+    move = run_pair('RIGHT', 14, move_path)
     mad_move, _ = half_stats(move)
     assert mad_move > 1.0, f'move halves too similar: {mad_move:.3f}'
     ok.append(f'move pair OK: mean abs diff {mad_move:.3f} (> 1.0)')
 
-    h1 = hashlib.sha256(open('/tmp/pair_move.png', 'rb').read()).hexdigest()
-    run_pair('RIGHT', 14, '/tmp/pair_move2.png')
-    h2 = hashlib.sha256(open('/tmp/pair_move2.png', 'rb').read()).hexdigest()
+    h1 = hashlib.sha256(open(move_path, 'rb').read()).hexdigest()
+    move2_path = os.path.join(TMP, 'pair_move2.png')
+    run_pair('RIGHT', 14, move2_path)
+    h2 = hashlib.sha256(open(move2_path, 'rb').read()).hexdigest()
     assert h1 == h2, 'non-deterministic output'
     ok.append(f'determinism OK: sha256 {h1[:16]}… identical across runs')
 
