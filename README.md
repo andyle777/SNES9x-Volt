@@ -8,6 +8,8 @@ sessions from checkpoints assigned by the session commander.
 
 Version 0.5. No ROM is included or ever will be; supply your own.
 
+**28 Dec maintenance:** `framepair.py` and `test_framepair.py` now derive paths from `__file__` / temporary directories instead of fixed Linux paths (`0609d91e`, `abf0557e`). The 27 Dec scan recorded 174/174 regression tests before this portability follow-up; it is not a fresh Windows run.
+
 ## Architecture
 
 | Layer | File | Responsibility |
