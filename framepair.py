@@ -9,14 +9,15 @@ Usage:
     python3 framepair.py <state> <buttons> <frames> <out.png>
     buttons: comma list of names (RIGHT, A, X, ...) or '-' for none.
 """
+import os
 import sys
 import ctypes
 
-sys.path.insert(0, '/home/hatch/workspace/emulation')
+BASE = os.path.dirname(os.path.abspath(__file__))
+sys.path.insert(0, BASE)
 from driver import LibretroCore, BUTTONS
 from PIL import Image
 
-BASE = '/home/hatch/workspace/emulation'
 
 
 def frame_img(core):
@@ -26,10 +27,10 @@ def frame_img(core):
 
 def main():
     state, buttons, nframes, out = sys.argv[1], sys.argv[2], int(sys.argv[3]), sys.argv[4]
-    core = LibretroCore(BASE + '/bin/snes9x_libretro.so',
+    core = LibretroCore(os.path.join(BASE, 'bin', 'snes9x_libretro.so'),
                         system_dir=BASE, save_dir=BASE)
     core.lib.retro_get_memory_data.restype = ctypes.POINTER(ctypes.c_ubyte * 0x20000)
-    core.load_game(BASE + '/roms/Super Metroid (Japan, USA) (En,Ja).sfc')
+    core.load_game(os.path.join(BASE, 'roms', 'Super Metroid (Japan, USA) (En,Ja).sfc'))
     core.load_state(state)
     core.run_frames(20)
     a = frame_img(core)
